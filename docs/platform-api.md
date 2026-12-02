@@ -1,18 +1,44 @@
 # 九鼎平台 REST API 参考
 
-本文档汇总 jrun 依赖的九鼎平台 REST API。jrun 中所有直接 HTTP 调用都封装在
-`src/jrun/api.py`(`PlatformAPI`)，本文档是该模块（以及未来新增接口调用）的
-权威参考。
+本文档汇总 jrun 依赖的九鼎平台 REST API，是相关模块（以及未来新增接口调用）的
+权威参考；正文以平台抓包与实测结果为准，接口参数、响应形状和踩坑记录都写在这里。
 
-**维护约定**：平台接口变动时，先更新本文档，再改 `api.py` / 相关代码；反之，
-代码里新增任何平台接口调用，也必须回填本文档。CLAUDE.md 将此列为强制规则。
+维护约定：平台接口变动时先更新本文档，再改 `jiuding/rest.py` / `api.py` 等相关代码；
+代码里新增任何平台接口调用，也必须回填本文档（包括文末的对照表）。CLAUDE.md 将此列为强制规则。
+
+
+### 代码分层
+
+- `jrun/jiuding/` —— 九鼎平台的**原始接口层**，不含 jrun 业务逻辑：
+  - `jiuding/rest.py`（`JiudingRest`）：认证（AK/SK 换 Token、凭据来源）、HTTP
+    请求，以及**每个 REST 接口一个薄方法**（传入 body 和项目/项目集/集群/可用区
+    上下文，原样返回响应）：`exchange_token`、`get_userinfo`、
+    `projsets_select_joined`、`queue_select`、`job_select`、`shared_queue_list`、
+    `shared_queue_job_count`、`shared_queue_config`、`experiment_create`、
+    `experiment_select`、`experiment_update`、`experiment_delete`、
+    `approval_ownership_tree`、`job_snapshots_select`；以及 `paging()` /
+    `paginate()`。
+  - `jiuding/enums.py`：平台枚举值（任务状态码、调度策略、队列类别、镜像区域、
+    存储目录类型/访问模式）。
+- `jrun/api.py`（`PlatformAPI(JiudingRest)`）—— 基于原始接口的 jrun 逻辑：
+  projset 遍历、名称→ID 解析、共享队列名额、排队任务数、空卡解析、建实验 body、
+  实验查询/更新、审批事项树、单 job 查询与起任务。
+- `jrun/platform.py`（`PlatformClient`）—— 组合 `PlatformAPI`，负责实验文档 /
+  config 工作集 / 起任务 / 公共池 `approvalInfo`；对外只抛 `PlatformError`。
+
+> 2026-12 起 jrun **不再依赖 airsctl**：实验查询走 `experiment/select`，工作集更新走
+> `PUT /experiment/{id}`，起任务走「创建 JOB」，job 状态走 `job/select`，
+> 停止/归档走 `job/cancel`、`job/archive`（见第 15、16 节）。
+
+新增平台接口时：原始调用加到 `jiuding/rest.py`，业务逻辑加到 `api.py`，并更新
+本文档（包括末尾的对照表）。
 
 ## 通用说明
 
 ### Base URL
 
 - 统一入口：`https://platform-multi.baai.ac.cn`（jrun 代码使用的域名，
-  `api.py` 中的 `PLATFORM_API_BASE`，可用环境变量 `JRUN_API_BASE` 覆盖）
+  `jiuding/rest.py` 中的 `PLATFORM_API_BASE`，可用环境变量 `JRUN_API_BASE` 覆盖）
 - 各集群前端入口（如 `http://platform-dx6.baai.ac.cn` 大兴）只是域名不同，
   接口路径完全一致。本文档所有路径均省略 host。
 
@@ -54,6 +80,7 @@ Token 有效期默认 7200 秒（2 小时），过期需重新换取。
 
 ---
 
+
 ## 1. AK/SK 换取 Token
 
 - **路径**：`POST /api/v1/users/token/exchange`
@@ -69,7 +96,7 @@ Signature             = Hex(HMAC-SHA256(SK, StringToSign))
 ```
 
 - 时间戳格式：ISO 8601 UTC，如 `20260514T055649Z`，签名后 **5 分钟内有效**。
-- 实现参考：`api.py` 的 `compute_signature()`。
+- 实现参考：`jiuding/rest.py` 的 `compute_signature()`。
 
 ### 请求头
 
@@ -108,7 +135,8 @@ Signature             = Hex(HMAC-SHA256(SK, StringToSign))
 - **认证**：`AIRS-Token`
 
 jrun 用途：`create_experiment` 前取 `creatorId`（必填的 int64 proto 字段，
-服务端不会从 token 推导）。
+服务端不会从 token 推导）；`PlatformAPI.whoami()`（`jrun whoami`）归一化身份信息；
+远程提交服务（`docs/remote-service.md`）用**调用者自己的 token**调用本接口验证身份。
 
 响应（外层包 `code`/`data`）：
 
@@ -123,6 +151,12 @@ jrun 用途：`create_experiment` 前取 `creatorId`（必填的 int64 proto 字
   }
 }
 ```
+
+2026-11-27 实测（正常可用的账号）：`status` 为 `0`（上面示例中的 `1` 未必表示正常），
+另有 `identityType`（如 `"院内"`）、`disabledTime`（未停用时为 `"0"`）、
+`disabledOperatorId` 等字段。jrun 以 `disabledTime` 为空或 `"0"` 判定账号可用
+（`whoami()["active"]`），不依赖 `status` 的取值含义。无效 token 返回 HTTP 401
+`unauthenticated: invalid token: unable to identify user`。
 
 ---
 
@@ -144,190 +178,1380 @@ jrun 用途：为 projset 作用域接口（`queue/select`、`job-snapshots/sele
 
 ---
 
-## 4. 获取队列详情（配额/空闲资源）
 
-- **路径**：`POST /api/v1/queue/select`
-- **认证**：`AIRS-Token` + `AIRS-Proj-ID` + `AIRS-Projset-ID`
-  （可选 `AIRS-Cluster-ID` / `AIRS-Zone-ID`）
+## 4. 获取队列详情
+
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/queue/select
+
+方法：POST
+
+Header：
+
+|AIRS\-Token||用户Token|
+|---|---|---|
+|Airs\-Proj\-id|b121aae3\-2198\-4c91\-9e72\-355aa5a0e050|项目ID|
+|Airs\-Projset\-id|a8b8f665\-03ed\-4d6a\-9b2e\-2cb236a59d83|项目集ID|
+|AIRS\-Cluster\-ID|7ca8c76a\-0974\-4a69\-a232\-44e4de9254af|集群ID|
+|AIRS\-Zone\-ID|da27a37a\-ef05\-4972\-873b\-97dc96e62688|可用区ID|
 
 Body：
 
-```json
+```JSON
 {
-  "paging": {"order": "", "page": 1, "pageSize": 100, "sort": "", "total": 0},
-  "queueId": "ef1017d7-59ad-4f00-9cac-a21bdf677973",
-  "projId": "b121aae3-2198-4c91-9e72-355aa5a0e050",
-  "projsetId": "a8b8f665-03ed-4d6a-9b2e-2cb236a59d83"
+    "paging": {
+        "order": "",
+        "page": 1,
+        "pageSize": 100,
+        "sort": "",
+        "total": 0
+    },
+    "queueId": "ef1017d7-59ad-4f00-9cac-a21bdf677973",  // 队列ID
+    "projId": "b121aae3-2198-4c91-9e72-355aa5a0e050",    // 项目ID
+    "projsetId": "a8b8f665-03ed-4d6a-9b2e-2cb236a59d83"    // 项目集ID
 }
 ```
 
-`queueId` / `projId` 可省略以列出 projset 下全部队列。
+Response
 
-响应 `queueSummaryInfos[]`，关键字段：
+```JSON
+{
+    "paging": {
+        "pageSize": 100,
+        "page": 1,
+        "total": 1
+    },
+    "queueSummaryInfos": [
+        {
+            "id": "ef1017d7-59ad-4f00-9cac-a21bdf677973",
+            "name": "jiuding_airs1_h100",
+            "description": "",
+            "creatorName": "梁东伟",
+            "createdTime": "1787297608190",
+            "quotaDetail": **null**,
+            "jobInfos": [],
+            "quotaId": "8273b556-2773-4ba3-8bef-a1bcdfdcd0c3",
+            "users": [
+                "319833289021988894",
+                "319833543272300643"
+            ],
+            "creatorId": "319833900178219057",
+            "projsetId": "a8b8f665-03ed-4d6a-9b2e-2cb236a59d83",
+            "projId": "b121aae3-2198-4c91-9e72-355aa5a0e050",
+            "projsetName": "jiuding",
+            "projName": "jiuding_airs1",
+            "quotaDetailList": [
+                {
+                    "clusterName": "",
+                    "resourceDetail": {
+                        "acceleratorModel": "J1_ADV_H1-SXM4-80GB",
+                        "acceleratorCount": 8,
+                        "cpuCores": 160,
+                        "memGib": 1800,
+                        "sharedMemGib": 0,
+                        "acceleratorResourceName": "",
+                        "rdmaSharedCount": 0,
+                        "fbMemGib": "0",
+                        "cpuModel": "",
+                        "acceleratorMemGib": 0
+                    },
+                    "quotaId": "8273b556-2773-4ba3-8bef-a1bcdfdcd0c3",
+                    "replica": 0,
+                    "priority": "high"
+                }
+            ],
+            "usedQuota": {
+                "computing": {
+                    "J1_ADV_H1-SXM4-80GB": {
+                        "total": {
+                            "high": 8
+                        },
+                        "used": {}
+                    },
+                    "cpu": {
+                        "total": {
+                            "high": 160
+                        },
+                        "used": {}
+                    },
+                    "memory": {
+                        "total": {
+                            "high": 1800
+                        },
+                        "used": {}
+                    }
+                },
+                "name": "",
+                "id": "",
+                "computingMap": {
+                    "J1_ADV_H1-SXM4-80GB": {
+                        "total": {
+                            "high": {
+                                "acceleratorCount": 8,
+                                "cpu": 160,
+                                "memory": 1800
+                            }
+                        },
+                        "used": {}
+                    }
+                }
+            },
+            "requireNodeLabel": [
+                "online"
+            ],
+            "labels": {},
+            "zoneId": "0922cfc7-8710-4c6d-9660-c9dd448ad1ac",
+            "clusterId": "cb363735-bf90-47c3-9d7f-49f4965cbb27",
+            "quotaInfoList": [
+                {
+                    "clusterId": "cb363735-bf90-47c3-9d7f-49f4965cbb27",
+                    "zoneQuotaInfoList": [
+                        {
+                            "zoneId": "0922cfc7-8710-4c6d-9660-c9dd448ad1ac",
+                            "quotaMetaList": [
+                                {
+                                    "clusterName": "",
+                                    "resourceDetail": {
+**                                        "acceleratorModel": "J1_ADV_H1-SXM4-80GB",**
+**                                        "acceleratorCount": 8,**
+**                                        "cpuCores": 160,**
+**                                        "memGib": 1800,**
+                                        "sharedMemGib": 0,
+                                        "acceleratorResourceName": "",
+                                        "rdmaSharedCount": 0,
+                                        "fbMemGib": "0",
+                                        "cpuModel": "",
+                                        "acceleratorMemGib": 0
+                                    },
+                                    "quotaId": "8273b556-2773-4ba3-8bef-a1bcdfdcd0c3",
+                                    "replica": 0,
+                                    "priority": "high"
+                                }
+                            ],
+                            "volumeQuota": **null**,
+                            "zoneName": "sz2-calc1-zonea",
+                            "zoneDisplayName": "可用区A"
+                        }
+                    ],
+                    "clusterName": "sz2-calc1",
+                    "clusterDisplayName": "北京上庄"
+                }
+            ],
+            "queueType": "QUEUE_TYPE_DEFAULT",
+            "scheduleStrategy": 2,
+            "status": "QUEUE_STATUS_ACTIVE"
+        }
+    ]
+}
+```
 
-- `id` / `name` / `projId` / `projsetId` / `clusterId` / `zoneId` —— 定位信息，
-  jrun 的 `queue_location_info()` 从这里提取提交所需的 queue/quota/cluster/zone。
-- `usedQuota.computing.<acceleratorModel>.{total,used}` —— 按优先级分桶的
-  配额总量与用量，`PlatformAPI.queue_free_resources()` 据此算空闲卡数。
-- `quotaDetailList[].resourceDetail.acceleratorModel` —— 队列的加速卡型号。
-- `projsetName` / `projName` —— 项目集/项目名称；`quotaInfoList[].{clusterDisplayName,
-  zoneQuotaInfoList[].zoneDisplayName}` —— 地域/可用区显示名。jrun 的 YAML
-  使用 `project_set_name`、`project_name`、`region_name`、`zone_name`、
-  `queue_name` 进行名称链解析，平台 ID 只保留在内部提交 payload 中。
-- `status`：`QUEUE_STATUS_ACTIVE` 等。
 
-<details>
-<summary>完整响应示例</summary>
+## 5. 获取队列下 job 详情
+
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/job/select
+
+方法：POST
+
+Header：
+
+|AIRS\-Token||用户Token|
+|---|---|---|
+|Airs\-Proj\-id|b121aae3\-2198\-4c91\-9e72\-355aa5a0e050|项目ID|
+|Airs\-Projset\-id|a8b8f665\-03ed\-4d6a\-9b2e\-2cb236a59d83|项目集ID|
+|AIRS\-Cluster\-ID|7ca8c76a\-0974\-4a69\-a232\-44e4de9254af|集群ID|
+|AIRS\-Zone\-ID|da27a37a\-ef05\-4972\-873b\-97dc96e62688|可用区ID|
+
+Body：
+
+```JSON
+{
+    "paging": {
+        "page": 1,
+        "pageSize": 10,
+        "sort": "",
+        "order": ""
+    },
+    "queueId": "ef1017d7-59ad-4f00-9cac-a21bdf677973",
+    "experimentType": 1,
+    "job_state": [
+        0,
+        1,
+        5,
+        6
+    ],
+    "extendHeader": {
+        "AIRS-Projset-ID": "a8b8f665-03ed-4d6a-9b2e-2cb236a59d83",
+        "AIRS-Proj-ID": "b121aae3-2198-4c91-9e72-355aa5a0e050"
+    }
+}
+```
+
+Response
+
+```SQL
+{
+    "paging": {
+        "pageSize": 10,
+        "page": 1,
+        "total": 2
+    },
+    "jobInfos": [
+        {
+            "id": "ad8d3c9d-a005-42eb-b4b7-31e34baeda14",
+            "status": "Running",
+            "createdTime": "1788362902921",
+            "creatorName": "王宁",
+            "enqueueTime": "1788362903545",
+            "endTime": "0",
+            "imageRegion": "PUBLIC",
+            "basicImage": "harbor.platform.baai-inner.ac.cn/library/vllm:v0.9.0.3",
+            "trainFrame": "PyTorch",
+            "duration": "0",
+            "dataset": {
+                "types": 0,
+                "items": [],
+                "rootPath": ""
+            },
+            "workPath": "",
+            "restartPolicy": "Never",
+            "gitPrefix": "",
+            "gitBranch": "",
+            "gitCommit": "",
+            "code": "",
+            "command": "sleep 1440000000000000000",
+            "hyperParameter": {},
+            "queueName": "tech-platform_research_queue-dev",
+            "priority": "medium",
+            "roleInfos": [
+                {
+                    "name": "Master",
+                    "replicas": 1,
+                    "resourceRequestDetail": {
+                        "acceleratorModel": "NVIDIA_A100-SXM4-40GB",
+                        "acceleratorCount": 8,
+                        "cpuCores": 180,
+                        "memGib": 760,
+                        "sharedMemGib": 380,
+                        "acceleratorResourceName": "nvidia.com/gpu",
+                        "rdmaSharedCount": 8,
+                        "fbMemGib": "0",
+                        "cpuModel": "",
+                        "acceleratorMemGib": 0
+                    },
+                    "extraLabelInfo": {},
+                    "resourceRegion": "ACCELERATOR_SUITE"
+                }
+            ],
+            "creatorId": "319832889170591804",
+            "podInfos": [],
+            "quotaId": "4b4007d1-4cb6-40e4-86d1-43ee14167703",
+            "queueId": "d357ad08-4c85-471e-9df4-4f8b30066fcb",
+            "extraLabelInfo": {},
+            "codePackageName": "",
+            "projsetId": "11b84cbb-c624-49be-8cd0-149ed5328df2",
+            "projId": "cf31e2de-9584-421a-9621-ba812da07bca",
+            "projsetName": "tech-platform",
+            "projName": "tech-platform_research",
+            "events": [],
+            "experimentName": "vllm1",
+            "experimentType": 1,
+            "podGroup": {},
+            "experimentId": "f665672b-05c9-4d22-af59-d26cff75df62",
+            "slotsPerWorker": 0,
+            "slaWaitingTime": "",
+            "jobOrigin": "JOB_ORIGIN_PORTAL",
+            "profilerInfo": {
+                "enabled": false,
+                "level": "typical",
+                "envs": {},
+                "storages": []
+            },
+            "modelVersionId": "",
+            "modelVersionIdItems": [],
+            "showId": "ad8d3c9d-a005-42eb-b4b7-31e34baeda14",
+            "configId": "4e543e35-a7d4-451f-829d-13db7d5a6550",
+            "auto": false,
+            "realTrainFrame": "PyTorch",
+            "states": "{\"States\": [{\"Time\": 1788362902921, \"State\": 0, \"Status\": \"Pending\"}, {\"Time\": 1788362903545, \"State\": 6, \"Status\": \"Scheduling\"}, {\"Time\": 1788391720425, \"State\": 5, \"Status\": \"Starting\"}, {\"Time\": 1788391988137, \"State\": 1, \"Status\": \"Running\"}]}",
+            "requireNodeLabel": [],
+            "selectedNodes": [],
+            "configName": "config1-2-1",
+            "zoneId": "da27a37a-ef05-4972-873b-97dc96e62688",
+            "clusterId": "7ca8c76a-0974-4a69-a232-44e4de9254af",
+            "zoneDisplayName": "可用区A",
+            "clusterDisplayName": "北京-大兴",
+            "zoneName": "dx-calc1-zonea",
+            "clusterName": "dx-calc1",
+            "restartScope": "FailedInstanceOnly",
+            "isPrivileged": false,
+            "modelStorageInfoItems": [],
+            "internalPriority": 0,
+            "adminPriorityAdjusted": false,
+            "heteroType": 1,
+            "isGpuProfiling": false,
+            "queueStatus": "QUEUE_STATUS_ACTIVE"
+        },
+        {
+            "id": "1421c639-2c3b-4708-a9cf-95e08e1b86bc",
+            "status": "Running",
+            "createdTime": "1788248455508",
+            "creatorName": "王宁",
+            "enqueueTime": "1788248456937",
+            "endTime": "0",
+            "imageRegion": "PUBLIC",
+            "basicImage": "harbor.platform.baai-inner.ac.cn/library/vllm:v0.9.0.3",
+            "trainFrame": "PyTorch",
+            "duration": "0",
+            "dataset": {
+                "types": 0,
+                "items": [],
+                "rootPath": ""
+            },
+            "workPath": "",
+            "restartPolicy": "Never",
+            "gitPrefix": "",
+            "gitBranch": "",
+            "gitCommit": "",
+            "code": "",
+            "command": "sleep 1440000000000000000",
+            "hyperParameter": {},
+            "queueName": "tech-platform_research_queue-dev",
+            "priority": "high",
+            "roleInfos": [
+                {
+                    "name": "Master",
+                    "replicas": 1,
+                    "resourceRequestDetail": {
+                        "acceleratorModel": "NVIDIA_A100-SXM4-40GB",
+                        "acceleratorCount": 8,
+                        "cpuCores": 180,
+                        "memGib": 760,
+                        "sharedMemGib": 380,
+                        "acceleratorResourceName": "nvidia.com/gpu",
+                        "rdmaSharedCount": 8,
+                        "fbMemGib": "0",
+                        "cpuModel": "",
+                        "acceleratorMemGib": 0
+                    },
+                    "extraLabelInfo": {},
+                    "resourceRegion": "ACCELERATOR_SUITE"
+                }
+            ],
+            "creatorId": "319832889170591804",
+            "podInfos": [],
+            "quotaId": "4b4007d1-4cb6-40e4-86d1-43ee14167703",
+            "queueId": "d357ad08-4c85-471e-9df4-4f8b30066fcb",
+            "extraLabelInfo": {},
+            "codePackageName": "",
+            "projsetId": "11b84cbb-c624-49be-8cd0-149ed5328df2",
+            "projId": "cf31e2de-9584-421a-9621-ba812da07bca",
+            "projsetName": "tech-platform",
+            "projName": "tech-platform_research",
+            "events": [],
+            "experimentName": "vllm1",
+            "experimentType": 1,
+            "podGroup": {},
+            "experimentId": "f665672b-05c9-4d22-af59-d26cff75df62",
+            "slotsPerWorker": 0,
+            "slaWaitingTime": "1h",
+            "jobOrigin": "JOB_ORIGIN_PORTAL",
+            "profilerInfo": {
+                "enabled": false,
+                "level": "typical",
+                "envs": {},
+                "storages": []
+            },
+            "modelVersionId": "",
+            "modelVersionIdItems": [],
+            "showId": "1421c639-2c3b-4708-a9cf-95e08e1b86bc",
+            "configId": "a3252c26-b5d7-4b14-ac82-ae79d85abae8",
+            "auto": false,
+            "realTrainFrame": "PyTorch",
+            "states": "{\"States\": [{\"Time\": 1788248455508, \"State\": 0, \"Status\": \"Pending\"}, {\"Time\": 1788248456937, \"State\": 6, \"Status\": \"Scheduling\"}, {\"Time\": 1788248464419, \"State\": 5, \"Status\": \"Starting\"}, {\"Time\": 1788248466623, \"State\": 1, \"Status\": \"Running\"}]}",
+            "requireNodeLabel": [],
+            "selectedNodes": [],
+            "configName": "config1-1",
+            "zoneId": "da27a37a-ef05-4972-873b-97dc96e62688",
+            "clusterId": "7ca8c76a-0974-4a69-a232-44e4de9254af",
+            "zoneDisplayName": "可用区A",
+            "clusterDisplayName": "北京-大兴",
+            "zoneName": "dx-calc1-zonea",
+            "clusterName": "dx-calc1",
+            "restartScope": "FailedInstanceOnly",
+            "isPrivileged": false,
+            "modelStorageInfoItems": [],
+            "internalPriority": 0,
+            "adminPriorityAdjusted": false,
+            "heteroType": 1,
+            "isGpuProfiling": false,
+            "queueStatus": "QUEUE_STATUS_ACTIVE"
+        }
+    ]
+}
+```
+
+
+## 6. 获取队列下开发环境详情
+
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/workspaces/select
+
+方法：POST
+
+Header：
+
+|AIRS\-Token||用户Token|
+|---|---|---|
+|Airs\-Proj\-id|b121aae3\-2198\-4c91\-9e72\-355aa5a0e050|项目ID|
+|Airs\-Projset\-id|a8b8f665\-03ed\-4d6a\-9b2e\-2cb236a59d83|项目集ID|
+|AIRS\-Cluster\-ID|7ca8c76a\-0974\-4a69\-a232\-44e4de9254af|集群ID|
+|AIRS\-Zone\-ID|da27a37a\-ef05\-4972\-873b\-97dc96e62688|可用区ID|
+
+Body：
+
+```JSON
+{
+    "paging": {
+        "page": 1,
+        "pageSize": 10,
+        "sort": "",
+        "order": ""
+    },
+    "queueId": "d357ad08-4c85-471e-9df4-4f8b30066fcb",
+    "queryStatus": [
+        7,
+        1
+    ],
+    "userId": null
+}
+```
+
+Response
+
+```JSON
+{
+    "paging": {
+        "pageSize": 10,
+        "page": 1,
+        "total": 1
+    },
+    "items": [
+        {
+            "id": "6b4e62c4-89ec-4699-a1a7-86ada9a958ea",
+            "name": "wangningdev4",
+            "status": 1,
+            "queueId": "d357ad08-4c85-471e-9df4-4f8b30066fcb",
+            "quotaDetail": {
+                "clusterName": "airs-beijing-01",
+                "resourceDetail": {
+                    "acceleratorModel": "NVIDIA_A100-SXM4-40GB",
+                    "acceleratorCount": 1,
+                    "cpuCores": 32,
+                    "memGib": 100,
+                    "sharedMemGib": 50,
+                    "acceleratorResourceName": "nvidia.com/gpu",
+                    "rdmaSharedCount": 0,
+                    "fbMemGib": "0",
+                    "cpuModel": "",
+                    "acceleratorMemGib": 0
+                },
+                "quotaId": "",
+                "replica": 0,
+                "priority": ""
+            },
+            "advanceConfig": {
+                "storageInfo": [
+                    {
+                        "directoryType": 5,
+                        "accessMode": 1,
+                        "userId": "0",
+                        "volumesPath": "",
+                        "mountPointPath": ""
+                    },
+                    {
+                        "directoryType": 4,
+                        "accessMode": 1,
+                        "userId": "0",
+                        "volumesPath": "",
+                        "mountPointPath": ""
+                    },
+                    {
+                        "directoryType": 2,
+                        "accessMode": 0,
+                        "userId": "0",
+                        "volumesPath": "",
+                        "mountPointPath": ""
+                    }
+                ],
+                "hasJupyter": false
+            },
+            "creatorId": "319832889170591804",
+            "creatorName": "王宁",
+            "createdTime": "1782978545769",
+            "SSHLogin": "",
+            "description": "",
+            "otherDirNames": [],
+            "imageRegion": "PUBLIC",
+            "resourceRegion": "CUSTOMIZED_ACCELERATOR",
+            "imageId": "386d6a05-a55c-479a-b9f8-534b51b9ca6f",
+            "imageName": "",
+            "podName": "job-3abcb5c6-d2b4-4877-82c8-fa05d1db4daa-master-0",
+            "projsetId": "11b84cbb-c624-49be-8cd0-149ed5328df2",
+            "projId": "cf31e2de-9584-421a-9621-ba812da07bca",
+            "projectName": "tech-platform_research",
+            "projsetName": "tech-platform",
+            "queueName": "tech-platform_research_queue-dev",
+            "failReason": "",
+            "alias": "wangning",
+            "hasBuildingSnapshot": false,
+            "currentImageName": "",
+            "modelVersionId": "",
+            "modelVersionIdItems": [],
+            "dataset": {
+                "types": 1,
+                "items": [],
+                "rootPath": ""
+            },
+            "lastStartTime": "1784103313248",
+            "lastStopTime": "1784103292884",
+            "lastStopUserId": "0",
+            "lastStopUserName": "",
+            "isPrivileged": false,
+            "jobId": "",
+            "clusterId": "7ca8c76a-0974-4a69-a232-44e4de9254af",
+            "zoneId": "da27a37a-ef05-4972-873b-97dc96e62688",
+            "clusterDisplayName": "北京-大兴",
+            "zoneDisplayName": "可用区A",
+            "isJupyterCloudIde": false,
+            "jupyterServiceToken": "",
+            "isAutoSaveSnap": false,
+            "isGpuProfiling": false,
+            "queueStatus": "QUEUE_STATUS_ACTIVE"
+        }
+    ]
+}
+```
+
+
+## 7. 创建实验
+
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/experiment
+
+方法：POST
+
+Header：
+
+|AIRS\-Token||用户Token|
+|---|---|---|
+|Airs\-Proj\-id|b121aae3\-2198\-4c91\-9e72\-355aa5a0e050|项目ID|
+|Airs\-Projset\-id|a8b8f665\-03ed\-4d6a\-9b2e\-2cb236a59d83|项目集ID|
+|AIRS\-Cluster\-ID|7ca8c76a\-0974\-4a69\-a232\-44e4de9254af|集群ID|
+|AIRS\-Zone\-ID|da27a37a\-ef05\-4972\-873b\-97dc96e62688|可用区ID|
+
+Body：
+
+```JSON
+{
+    "projId": "4c5ea2c6-02c3-4c28-a874-7b638f05a8e5",
+    "projsetId": "67b36b88-c73b-4d9a-97b1-88bba474bd2f",
+    "name": "test-create-experiment",
+    "description": "",
+    "experimentType": "1",
+    "trainFrame": "PyTorch",
+    "timeType": 60000,
+    "duration": 0,
+    "duration1": 0,
+    "codeConfig": "0",
+    "createdTime": "",
+    "delivery": false,
+    "mirrorType": "",
+    "nativeCluster": "",
+    "restartPolicy": "",
+    "storageInfo": [
+        {
+            "directoryType": 5,
+            "accessMode": 1
+        },
+        {
+            "directoryType": 4,
+            "accessMode": 1
+        },
+        {
+            "directoryType": 2,
+            "accessMode": 1
+        }
+    ],
+    "advanceConfigInfos": [
+        {
+            "codeConfig": "0",
+            "configName": "config1",
+            "gitPrefix": "",
+            "gitee": "",
+            "gitBranch": "",
+            "gitCommit": "",
+            "command": "sleep 300",
+            "hyperParameterPresent": [
+                {
+                    "key": "ENV",
+                    "value": "ENV_VAL"
+                }
+            ],
+            "hyperParameter": {
+                "ENV": "ENV_VAL"
+            },
+            "slotsPerWorker": 0,
+            "code": "",
+            "codePath": "",
+            "queueName": "",
+            "resourceConfigList": [
+                {
+                    "dataset": {
+                        "items": []
+                    },
+                    "id": "",
+                    "imageName": "",
+                    "priority": "high",
+                    "queueId": "eeed1116-9721-4a5f-87d6-6daa56d5bd54",
+                    "queueName": "jiuding-test_airs-test1_queue1",
+                    "quotaId": "",
+                    "podRestartPolicy": "Never",
+                    "restartScope": "FailedInstanceOnly",
+                    "roleInfoList": [
+                        {
+                            "name": "Master",
+                            "replicas": 1,
+                            "resourceRegion": "CUSTOMIZED_ACCELERATOR",
+                            "resourceRequestDetail": {
+                                "acceleratorModel": "NVIDIA_A100-SXM4-40GB",
+                                "acceleratorCount": 0,
+                                "cpuCores": 2,
+                                "memGib": 2,
+                                "sharedMemGib": 1,
+                                "rdmaSharedCount": 0
+                            }
+                        }
+                    ],
+                    "basicImage": "harbor.platform.baai-inner.ac.cn/library/pytorch-sshd:23.08",
+                    "imageRegion": "PUBLIC",
+                    "zoneId": "da27a37a-ef05-4972-873b-97dc96e62688",
+                    "clusterId": "7ca8c76a-0974-4a69-a232-44e4de9254af",
+                    "clusterDisplayName": "北京-大兴",
+                    "zoneDisplayName": "可用区A",
+                    "modelStorageInfo": {
+                        "repoType": "PRIVATE",
+                        "modelVersionId": ""
+                    },
+                    "modelStorageInfoItems1": [],
+                    "modelStorageInfoItems": [],
+                    "sourceType": "ONLINE_MODEL",
+                    "selectedNodes": []
+                }
+            ],
+            "queueId": "",
+            "resourceConfigListCatch": [
+                {
+                    "dataset": {
+                        "items": []
+                    },
+                    "id": "",
+                    "imageName": "",
+                    "priority": "high",
+                    "queueId": "",
+                    "queueName": "",
+                    "quotaId": "",
+                    "podRestartPolicy": "Never",
+                    "restartScope": "FailedInstanceOnly",
+                    "roleInfoList": [],
+                    "basicImage": "",
+                    "imageRegion": "PRIVATE",
+                    "zoneId": "",
+                    "clusterId": "",
+                    "clusterDisplayName": "",
+                    "zoneDisplayName": "",
+                    "modelStorageInfo": {
+                        "repoType": "PRIVATE",
+                        "modelVersionId": ""
+                    },
+                    "modelStorageInfoItems1": [],
+                    "modelStorageInfoItems": [],
+                    "sourceType": "ONLINE_MODEL"
+                }
+            ]
+        }
+    ],
+    "experimentId": "",
+    "nameSpace": "",
+    "creator": "于志浩",
+    "creatorId": "319833125557370885",
+    "profilerInfo": {
+        "enabled": false,
+        "level": "typical"
+    },
+    "heteroType": 1,
+    "modelStorageInfo": {},
+    "flag": false
+}
+```
+
+Response:
+
+```JSON
+{
+    "experimentId": "ea62a26e-2a63-43cf-9399-a15a5524139e",
+    "experimentName": "test-create-experiment"
+}
+```
+
+
+## 8. 查询实验（列表 / 详情）
+
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/experiment/select
+
+方法：POST
+
+Header：
+
+|AIRS\-Token||用户Token|
+|---|---|---|
+|Airs\-Proj\-id||项目ID|
+|Airs\-Projset\-id||项目集ID（**必填**，缺省 403）|
+
+Body（按名称，平台侧为模糊匹配，客户端需再做一次精确比较）：
+
+```JSON
+{
+    "paging": {"page": 1, "pageSize": 100, "sort": "", "order": ""},
+    "name": "test-exp"
+}
+```
+
+Body（按 ID，精确匹配；jrun 用它读实验详情）：
+
+```JSON
+{
+    "paging": {"page": 1, "pageSize": 1},
+    "experimentId": "c347c52e-5772-4cfc-b03b-cf3b0499f79e"
+}
+```
+
+Response：`experimentSummaryInfos` 数组，每一项就是**完整实验文档**（含
+`advanceConfigInfos`、`storageInfo`、`projId`/`projsetId`、`creatorId` 等）：
+
+```JSON
+{
+    "paging": {"pageSize": 1, "page": 1, "total": 1},
+    "experimentSummaryInfos": [
+        {
+            "experimentId": "c347c52e-5772-4cfc-b03b-cf3b0499f79e",
+            "experimentName": "test-exp",
+            "description": "",
+            "trainFrame": "PyTorch",
+            "restartPolicy": "Never",
+            "storageInfo": [
+                {"directoryType": 5, "accessMode": 1, "userId": "319833164123996236",
+                 "volumesPath": "", "mountPointPath": "", "medium": "STORAGE_MEDIUM_FLASH"}
+            ],
+            "advanceConfigInfos": [
+                {
+                    "configName": "config1",
+                    "confId": "31e65177-b167-4fd6-98c7-b6a517ab02bd",
+                    "command": "sleep infinity",
+                    "hyperParameter": {},
+                    "resourceConfigList": ["...同创建接口..."]
+                }
+            ],
+            "creatorId": "319833164123996236",
+            "projId": "e31a8bd7-5c5e-47d5-a070-4ab934bff3c9",
+            "projsetId": "a7d74c82-9265-41a6-a5c8-9828efde24ae",
+            "experimentType": 1,
+            "totalJobCount": 26,
+            "runningJobCount": 0
+        }
+    ]
+}
+```
+
+说明：
+
+- 没有 `data` 包装；`GET /experiment/{id}`、`POST /experiment/list`、
+  `POST /experiment/detail` 均返回 `500 Method Not Allowed`，不要使用。
+- `name` 过滤是模糊的（`test-exp` 会命中 `test-exp-2`），需要精确名请自行比较
+  `experimentName`。
+- 来源：2026-12 只读探测（`scripts/probe_platform.py read`）。
+
+---
+
+
+## 9. 编辑实验
+
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/experiment/{experimentId}
+
+方法：PUT
+
+Header：
+
+|AIRS\-Token||用户Token|
+|---|---|---|
+|Airs\-Proj\-id||项目ID|
+|Airs\-Projset\-id||项目集ID（必填，缺省 403）|
+
+Body：`experimentId` + `createExperimentRequest`（完整实验文档，**全量替换**语义，
+`advanceConfigInfos` 会被整体覆盖）：
+
+```JSON
+{
+    "experimentId": "c347c52e-5772-4cfc-b03b-cf3b0499f79e",
+    "createExperimentRequest": {
+        "experimentId": "c347c52e-5772-4cfc-b03b-cf3b0499f79e",
+        "name": "test-exp",
+        "experimentName": "test-exp",
+        "description": "",
+        "trainFrame": "PyTorch",
+        "restartPolicy": "Never",
+        "storageInfo": ["...同创建接口..."],
+        "advanceConfigInfos": ["...整体替换为当前工作集..."],
+        "creatorId": "319833164123996236",
+        "projId": "e31a8bd7-5c5e-47d5-a070-4ab934bff3c9",
+        "projsetId": "a7d74c82-9265-41a6-a5c8-9828efde24ae",
+        "experimentType": 1
+    }
+}
+```
+
+说明（2026-12 实测踩过的两个坑）：
+
+- **`name` 必填**：`experiment/select` 返回的文档只有 `experimentName`，直接原样 PUT 会得到
+  `500 ... invalid CreateExperimentRequest.Name: value length must be at least 1 runes`。
+  平台前端两个字段都发，jrun 在缺 `name` 时从 `experimentName` 补。
+- `confId` 可以不传或传旧值，平台会重新分配；想删掉某个 config 就是提交不含它的
+  `advanceConfigInfos` 列表（不会因此 stop 已启动的 job）。
+
+---
+
+
+## 10. 删除实验
+
+- **路径**：`POST /api/v1/experiment/delete`
+- **认证**：`AIRS-Token` + `AIRS-Proj-ID` + `AIRS-Projset-ID`
+- **来源**：2026-09 平台前端抓包（实验管理列表页删除操作）
+
+Body（支持批量）：
 
 ```json
 {
-  "paging": {"pageSize": 100, "page": 1, "total": 1},
-  "queueSummaryInfos": [
+  "experimentItems": [
     {
-      "id": "ef1017d7-59ad-4f00-9cac-a21bdf677973",
-      "name": "jiuding_airs1_h100",
-      "quotaId": "8273b556-2773-4ba3-8bef-a1bcdfdcd0c3",
-      "projsetId": "a8b8f665-03ed-4d6a-9b2e-2cb236a59d83",
-      "projId": "b121aae3-2198-4c91-9e72-355aa5a0e050",
-      "quotaDetailList": [
-        {
-          "resourceDetail": {
-            "acceleratorModel": "J1_ADV_H1-SXM4-80GB",
-            "acceleratorCount": 8, "cpuCores": 160, "memGib": 1800
-          },
-          "quotaId": "8273b556-2773-4ba3-8bef-a1bcdfdcd0c3",
-          "priority": "high"
-        }
-      ],
-      "usedQuota": {
-        "computing": {
-          "J1_ADV_H1-SXM4-80GB": {"total": {"high": 8}, "used": {}},
-          "cpu": {"total": {"high": 160}, "used": {}},
-          "memory": {"total": {"high": 1800}, "used": {}}
-        }
-      },
-      "zoneId": "0922cfc7-8710-4c6d-9660-c9dd448ad1ac",
-      "clusterId": "cb363735-bf90-47c3-9d7f-49f4965cbb27",
-      "quotaInfoList": [
-        {
-          "clusterId": "cb363735-bf90-47c3-9d7f-49f4965cbb27",
-          "clusterName": "sz2-calc1",
-          "clusterDisplayName": "北京上庄",
-          "zoneQuotaInfoList": [
-            {"zoneId": "0922cfc7-8710-4c6d-9660-c9dd448ad1ac",
-             "zoneName": "sz2-calc1-zonea", "zoneDisplayName": "可用区A"}
-          ]
-        }
-      ],
-      "queueType": "QUEUE_TYPE_DEFAULT",
-      "status": "QUEUE_STATUS_ACTIVE"
+      "experimentId": "c347c52e-5772-4cfc-b03b-cf3b0499f79e",
+      "experimentName": "test-job",
+      "creatorId": "310419076713283592",
+      "archive": 1
     }
   ]
 }
 ```
 
-</details>
+> **注意**：body 中 `"archive": 1` 表明平台侧是「归档」语义而非物理删除
+> （前端「实验管理」页有 `archive=false` 查询参数）。对已提交 job 的影响
+> 未实测确认，`jrun experiment delete` 的命令 help 中向用户注明了归档语义。
+
+jrun 实现：`PlatformAPI.delete_experiment()`（`jrun experiment delete`）。
+`creatorId` 为必填字段，服务端不从 token 推导，调用前经 `userinfo` 解析
+（同 `create_experiment`）。projset 上下文缺省时回落到账号第一个已加入的
+projset（同 `job_snapshots` 的 `_default_projset_id`）。
 
 ---
 
-## 5. 查询 Job 列表（按队列 / 按实验）
 
-- **路径**：`POST /api/v1/job/select`
-- **认证**：`AIRS-Token` + `AIRS-Proj-ID` + `AIRS-Projset-ID`
+## 11. 获取任务明细
 
-jrun 实现：按实验过滤用于 `jrun experiment jobs`（`experiment_jobs()` /
-`experiment_jobs_all()`，自动翻页）；按队列过滤目前未使用。
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/job\-snapshots/select
 
-与 `queue/select` 一样是 projset 作用域：不传 projset 上下文返回 403。
-`experiment_jobs_all` 在未显式传 `projset_id` 时会用一个 `pageSize=1` 的
-探测请求遍历账号加入的 projset（`_probe_job_select_projset`），取第一个不
-403 的 projset 翻页；全部 403 则抛出最后一个错误。
+方法：POST
 
-同一个接口支持多种过滤方式：
+Header：
 
-### 5.1 按队列过滤（平台「队列详情」页）
+|AIRS\-Token||用户Token|
+|---|---|---|
+|Airs\-Proj\-id|b121aae3\-2198\-4c91\-9e72\-355aa5a0e050|项目ID|
+|Airs\-Projset\-id|a8b8f665\-03ed\-4d6a\-9b2e\-2cb236a59d83|项目集ID|
+|AIRS\-Cluster\-ID|7ca8c76a\-0974\-4a69\-a232\-44e4de9254af|集群ID|
+|AIRS\-Zone\-ID|da27a37a\-ef05\-4972\-873b\-97dc96e62688|可用区ID|
 
-```json
+Body：
+
+```JSON
 {
-  "paging": {"page": 1, "pageSize": 10, "sort": "", "order": ""},
-  "queueId": "ef1017d7-59ad-4f00-9cac-a21bdf677973",
-  "experimentType": 1,
-  "job_state": [0, 1, 5, 6],
-  "extendHeader": {
-    "AIRS-Projset-ID": "a8b8f665-03ed-4d6a-9b2e-2cb236a59d83",
-    "AIRS-Proj-ID": "b121aae3-2198-4c91-9e72-355aa5a0e050"
-  }
+    "paging": {
+        "page": 1,
+        "pageSize": 10,
+        "sort": "",
+        "order": ""
+    },
+    "timeBegin": 1788192000000, // 可选
+    "timeEnd": 1788537599000,  // 可选
+    "projsetId": null,
+    "projId": "4c5ea2c6-02c3-4c28-a874-7b638f05a8e5",
+    "queueIds": [],
+    "clusterIds": [
+        "7ca8c76a-0974-4a69-a232-44e4de9254af"
+    ],
+    "zoneIds": [
+        "da27a37a-ef05-4972-873b-97dc96e62688"
+    ],
+    "ownerName": "luna-openclaw" // 可选
 }
 ```
 
-### 5.2 按实验过滤（平台「实验详情」页，2026-09 抓包）
+Response：
 
-```json
+```JSON
 {
-  "paging": {"page": 1, "pageSize": 10, "sort": "", "order": ""},
-  "archiveType": "ACTIVE_TYPE",
-  "userId": null,
-  "experimentType": 1,
-  "experimentId": "df9a4985-b0f1-4531-a8cd-b7559b0f68ff",
-  "projset_ids": null,
-  "proj_ids": null,
-  "clusterId": "",
-  "zoneId": "",
-  "creatorIds": null
+    "paging": {
+        "pageSize": 10,
+        "page": 1,
+        "total": 2
+    },
+    "items": [
+        {
+            "jobId": "921481b4-3afd-48b8-886a-673b1c6d423d",
+            "ownerId": "40a604a7-0717-4ba2-9152-03a29022338f",
+            "ownerType": "workspace",
+            "ownerName": "luna-openclaw",
+            "priority": "high",
+            "creatorId": "319833574280798237",
+            "creatorName": "董娜",
+            "state": 1,
+            "stateName": "Running",
+            "beginTime": "1788449850847",
+            "enqueueTime": "1788449851410",
+            "startedTime": "1788449851000",
+            "endTime": "0",
+            "projsetId": "67b36b88-c73b-4d9a-97b1-88bba474bd2f",
+            "projId": "4c5ea2c6-02c3-4c28-a874-7b638f05a8e5",
+            "queueId": "eeed1116-9721-4a5f-87d6-6daa56d5bd54",
+            "quotaId": "8581d506-7b57-4adf-adad-48dcea37e34b",
+            "projsetName": "jiuding-test",
+            "projName": "jiuding-test_airs-test1",
+            "queueName": "jiuding-test_airs-test1_queue1",
+            "clusterName": "dx-calc1",
+            "clusterId": "7ca8c76a-0974-4a69-a232-44e4de9254af",
+            "clusterDisplayName": "北京-大兴",
+            "zoneName": "dx-calc1-zonea",
+            "zoneId": "da27a37a-ef05-4972-873b-97dc96e62688",
+            "zoneDisplayName": "可用区A",
+            "acceleratorType": "NVIDIA_A100-SXM4-40GB",
+            "acceleratorReq": 0,
+            "acceleratorUtil": -1,
+            "fbmemUtil": -1,
+            "cpuReq": 2,
+            "cpuUtil": 0.0015225725,
+            "memReqGib": 8,
+            "memUtil": 0.0518893068
+        },
+        {
+            "jobId": "70368225-f80c-4f96-a0e6-f5f1ac33a064",
+            "ownerId": "40a604a7-0717-4ba2-9152-03a29022338f",
+            "ownerType": "workspace",
+            "ownerName": "luna-openclaw",
+            "priority": "high",
+            "creatorId": "319833574280798237",
+            "creatorName": "董娜",
+            "state": 4,
+            "stateName": "Cancelled",
+            "beginTime": "1788250209207",
+            "enqueueTime": "1788250210398",
+            "startedTime": "1788250211000",
+            "endTime": "1788449848756",
+            "projsetId": "67b36b88-c73b-4d9a-97b1-88bba474bd2f",
+            "projId": "4c5ea2c6-02c3-4c28-a874-7b638f05a8e5",
+            "queueId": "eeed1116-9721-4a5f-87d6-6daa56d5bd54",
+            "quotaId": "8581d506-7b57-4adf-adad-48dcea37e34b",
+            "projsetName": "jiuding-test",
+            "projName": "jiuding-test_airs-test1",
+            "queueName": "jiuding-test_airs-test1_queue1",
+            "clusterName": "dx-calc1",
+            "clusterId": "7ca8c76a-0974-4a69-a232-44e4de9254af",
+            "clusterDisplayName": "北京-大兴",
+            "zoneName": "dx-calc1-zonea",
+            "zoneId": "da27a37a-ef05-4972-873b-97dc96e62688",
+            "zoneDisplayName": "可用区A",
+            "acceleratorType": "NVIDIA_A100-SXM4-40GB",
+            "acceleratorReq": 0,
+            "acceleratorUtil": -1,
+            "fbmemUtil": -1,
+            "cpuReq": 2,
+            "cpuUtil": 0.0030847143,
+            "memReqGib": 8,
+            "memUtil": 0.0545940553
+        }
+    ]
 }
 ```
 
-### 响应
 
-`jobInfos[]`，关键字段：
+## 12. 获取事项
 
-- `id` / `experimentId` / `experimentName` / `configName` / `configId`
-- `status`：`Running` / `Pending` / `Approving` / `Cancelled` 等；`states` 为
-  状态流转历史（JSON 字符串，State 码：0=Pending, 1=Running, 4=Cancelled,
-  5=Starting, 6=Scheduling, 9=Approving）。`Approving` 是公共队列任务等待审批
-  （2026-11-24 实测，在审批中 stop 后变为 `Cancelled`）；`Pending` 是平台上等待
-  调度的真实 job。两者 jrun 都视为活跃、可停止的状态。
-- `queueId` / `queueName` / `priority` / `roleInfos[]`（含资源请求明细）
-- `clusterId` / `zoneId` / `clusterName` / `zoneName` 及显示名
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/approval/project\-ownership/tree
 
-<details>
-<summary>单个 job 响应示例</summary>
+方法：POST
 
-```json
+Header：
+
+|AIRS\-Token||用户Token|
+|---|---|---|
+|Airs\-Proj\-id|b121aae3\-2198\-4c91\-9e72\-355aa5a0e050|项目ID|
+|Airs\-Projset\-id|a8b8f665\-03ed\-4d6a\-9b2e\-2cb236a59d83|项目集ID|
+|AIRS\-Cluster\-ID|7ca8c76a\-0974\-4a69\-a232\-44e4de9254af|集群ID|
+|AIRS\-Zone\-ID|da27a37a\-ef05\-4972\-873b\-97dc96e62688|可用区ID|
+
+Response：
+
+```JSON
 {
-  "id": "ad8d3c9d-a005-42eb-b4b7-31e34baeda14",
-  "status": "Running",
-  "createdTime": "1788362902921",
-  "creatorName": "王宁",
-  "basicImage": "harbor.platform.baai-inner.ac.cn/library/vllm:v0.9.0.3",
-  "command": "sleep 1440000000000000000",
-  "queueName": "tech-platform_research_queue-dev",
-  "priority": "medium",
-  "roleInfos": [
-    {
-      "name": "Master",
-      "replicas": 1,
-      "resourceRequestDetail": {
-        "acceleratorModel": "NVIDIA_A100-SXM4-40GB",
-        "acceleratorCount": 8, "cpuCores": 180, "memGib": 760
-      }
-    }
-  ],
-  "experimentName": "vllm1",
-  "experimentId": "f665672b-05c9-4d22-af59-d26cff75df62",
-  "experimentType": 1,
-  "states": "{\"States\": [{\"Time\": 1788362902921, \"State\": 0, \"Status\": \"Pending\"}]}",
-  "configName": "config1-2-1",
-  "zoneId": "da27a37a-ef05-4972-873b-97dc96e62688",
-  "clusterId": "7ca8c76a-0974-4a69-a232-44e4de9254af",
-  "clusterName": "dx-calc1",
-  "queueStatus": "QUEUE_STATUS_ACTIVE"
+    "levels": [
+        {
+            "level": "department",
+            "title": "部门",
+            "depth": 1
+        },
+        {
+            "level": "special",
+            "title": "专项",
+            "depth": 2
+        },
+        {
+            "level": "module",
+            "title": "模块",
+            "depth": 3
+        },
+        {
+            "level": "item",
+            "title": "事项",
+            "depth": 4
+        }
+    ],
+    "total": 320,
+    "tree": [
+        {
+            "id": "363",
+            "parentId": "0",
+            "level": "department",
+            "depth": 1,
+            "path": "/363/",
+            "name": "九鼎测试部门",
+            "owner": "",
+            "dueDate": "",
+            "teamId": "73",
+            "children": [
+                {
+                    "id": "364",
+                    "parentId": "363",
+                    "level": "special",
+                    "depth": 2,
+                    "path": "/363/364/",
+                    "name": "测试专项",
+                    "owner": "专项负责人",
+                    "dueDate": "2026-11-30",
+                    "teamId": "0",
+                    "children": [
+                        {
+                            "id": "365",
+                            "parentId": "364",
+                            "level": "module",
+                            "depth": 3,
+                            "path": "/363/364/365/",
+                            "name": "测试模块",
+                            "owner": "模块负责人",
+                            "dueDate": "2026-11-30",
+                            "teamId": "0",
+                            "children": [
+                                {
+                                    "id": "366",
+                                    "parentId": "365",
+                                    "level": "item",
+                                    "depth": 4,
+                                    "path": "/363/364/365/366/",
+                                    "name": "测试事项",
+                                    "owner": "事项负责人",
+                                    "dueDate": "2026-11-30",
+                                    "teamId": "0",
+                                    "children": []
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    ],
+    "departmentName": "九鼎测试部门"
 }
 ```
 
-</details>
 
-## 5.3 公共资源池与闲时资源
+## 13. 创建 JOB（前端抓包）
+
+> **注意（2026-12 更正）**：本节是从前端抓到的写法，按 `POST /api/v1/experiment` +
+> `experimentId` 提交时，平台会把它当成**新建实验**处理，返回
+> `500 dupilcated experiment in same project`。真正起任务的接口是
+> `POST /api/v1/job`（且必须带 `jobOrigin: "JOB_ORIGIN_CLI"`），见第 14 节
+> 「创建 JOB（实际接口）」。本节的 `approvalInfo` 字段说明仍然适用。
+
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/experiment
+
+方法：POST
+
+Header：
+
+|AIRS\-Token||用户Token|
+|---|---|---|
+|Airs\-Proj\-id|b121aae3\-2198\-4c91\-9e72\-355aa5a0e050|项目ID|
+|Airs\-Projset\-id|a8b8f665\-03ed\-4d6a\-9b2e\-2cb236a59d83|项目集ID|
+|AIRS\-Cluster\-ID|7ca8c76a\-0974\-4a69\-a232\-44e4de9254af|集群ID|
+|AIRS\-Zone\-ID|da27a37a\-ef05\-4972\-873b\-97dc96e62688|可用区ID|
+
+Body：参数与创建实验基本一致，advanceConfigInfos 中有且只有一个元素。增加了approvalInfo 字段。
+
+```JSON
+{
+    "experimentId": "e92de430-990d-4df1-b6b7-e5b4d77415a2",
+    "experimentName": "test-exp",
+    "description": "",
+    "createdTime": "1793945326789",
+    "trainFrame": "PyTorch",
+    "restartPolicy": "Never",
+    "storageInfo": [
+        {
+            "directoryType": 5,
+            "accessMode": 1,
+            "userId": "310419076713283592",
+            "volumesPath": "",
+            "mountPointPath": "",
+            "medium": "STORAGE_MEDIUM_FLASH"
+        },
+        {
+            "directoryType": 4,
+            "accessMode": 1,
+            "userId": "0",
+            "volumesPath": "",
+            "mountPointPath": "",
+            "medium": "STORAGE_MEDIUM_FLASH"
+        },
+        {
+            "directoryType": 2,
+            "accessMode": 1,
+            "userId": "0",
+            "volumesPath": "",
+            "mountPointPath": "",
+            "medium": "STORAGE_MEDIUM_FLASH"
+        }
+    ],
+    "advanceConfigInfos": [
+        {
+            "configName": "config1",
+            "command": "sleep 100",
+            "hyperParameter": {},
+            "resourceConfigList": [
+                {
+                    "id": "b11ce141-abca-4501-8cbf-5cea53247c2e",
+                    "queueId": "34547e06-947e-4f3e-9760-e8cadb6720d1",
+                    "priority": "high",
+                    "roleInfoList": [
+                        {
+                            "name": "Master",
+                            "replicas": 1,
+                            "resourceRequestDetail": {
+                                "acceleratorModel": "NVIDIA_V100-SXM2-32GB",
+                                "acceleratorCount": 1,
+                                "cpuCores": 10,
+                                "memGib": 64,
+                                "sharedMemGib": 32,
+                                "acceleratorResourceName": "nvidia.com/gpu",
+                                "rdmaSharedCount": 1,
+                                "fbMemGib": "0",
+                                "cpuModel": "",
+                                "acceleratorMemGib": 0
+                            },
+                            "extraLabelInfo": {},
+                            "resourceRegion": "ACCELERATOR_SUITE"
+                        }
+                    ],
+                    "quotaId": "",
+                    "queueName": "NVIDIA_V100-SXM2-32GB",
+                    "imageRegion": "PUBLIC",
+                    "basicImage": "harbor-dev.platform.baai-inner.ac.cn/library/pytorch-sshd:20260506100213",
+                    "acceleratorModel": "NVIDIA_V100-SXM2-32GB",
+                    "podRestartPolicy": "Never",
+                    "zoneId": "46751a80-24bf-4bc5-816a-d1554f8d02d5",
+                    "clusterId": "933f03b6-320f-4300-9a4d-927c737d52f1",
+                    "restartScope": "FailedInstanceOnly",
+                    "internalPriority": 0,
+                    "isGpuProfiling": false,
+                    "queueStatus": "QUEUE_STATUS_ACTIVE",
+                    "queueCategory": "QUEUE_CATEGORY_PUBLIC",
+                    "queuePriorityMode": "normal",
+                    "approvalInfo": {
+                        "cardCount": 1,
+                        "cardModel": "NVIDIA_V100-SXM2-32GB",
+                        "durationHours": 72,
+                        "usageDesc": "用途说明，至少50字。用途说明，至少50字。用途说明，至少50字。用途说明，至少50字。用途说明，至少50字。用途说明，至少50字。",
+                        "enableCheckpoint": true,
+                        "ownership": {
+                            "itemId": "366",
+                            "department": "九鼎测试部门",
+                            "special": "测试专项",
+                            "module": "测试模块",
+                            "item": "测试事项",
+                            "path": "九鼎测试部门/测试专项/测试模块/测试事项"
+                        }
+                    }
+                }
+            ],
+            "confId": "b40fe782-d330-41fb-b6a1-969910f2dcee"
+        }
+    ],
+    "creatorId": "310419076713283592",
+    "creatorName": "于志浩",
+    "totalJobCount": 0,
+    "nativeCluster": "default-cluster",
+    "projsetId": "3f13358f-efd8-4f7b-a169-99129988b9f0",
+    "projId": "26c8d9cc-99de-44a1-8870-ed0cd639e887",
+    "experimentType": 1,
+    "projsetName": "airs-qa",
+    "projName": "airs-qa_project1",
+    "heteroType": 1,
+    "updatedTime": "1793945460009",
+    "runningJobCount": 0,
+    "confId": "b40fe782-d330-41fb-b6a1-969910f2dcee",
+    "name": "test-exp",
+    "jobOrigin": 1,
+    "isPrivileged": false
+}
+```
+
+approvalInfo字段说明：
+
+cardCount：所有role卡数之和，需与role中保持一致
+
+cardModel：加速卡，与role保持一致
+
+durationHours：期望使用时长，超过72小时需要将 queuePriorityMode 改为high，走高优审批
+
+usageDesc: 用途说明，至少50字
+
+enableCheckpoint：是否保存checkpoint
+
+ownership：事项相关，取自获取事项接口
+
+
+---
+
+
+## 14. 创建 JOB（实际接口）
+
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/job
+
+方法：POST
+
+Header：
+
+|AIRS\-Token||用户Token|
+|---|---|---|
+|Airs\-Proj\-id||项目ID|
+|Airs\-Projset\-id||项目集ID|
+
+Body：airsctl `job run` 实际发送的结构（token 与项目上下文也可放在 `header` 信封里）：
+
+```JSON
+{
+    "header": {
+        "context": {"projId": "e31a8bd7-...", "projsetId": "a7d74c82-..."},
+        "token": "<用户Token>",
+        "trace": {"id": "<uuid>"}
+    },
+    "experimentId": "e92de430-990d-4df1-b6b7-e5b4d77415a2",
+    "name": "test-exp",
+    "experimentType": 1,
+    "creatorId": "319833164123996236",
+    "experimentOwnerId": "319833164123996236",
+    "projId": "e31a8bd7-5c5e-47d5-a070-4ab934bff3c9",
+    "projsetId": "a7d74c82-9265-41a6-a5c8-9828efde24ae",
+    "nameSpace": "airs",
+    "nativeCluster": "default-cluster",
+    "restartPolicy": "Never",
+    "trainFrame": "MPI",
+    "modelStorageInfo": {},
+    "storageInfo": ["...同实验文档..."],
+    "jobOrigin": "JOB_ORIGIN_CLI",
+    "confId": "31e65177-b167-4fd6-98c7-b6a517ab02bd",
+    "confName": "config1",
+    "advanceConfigInfos": ["<取自实验文档的那个 config，有且只有一个>"]
+}
+```
+
+Response：
+
+```JSON
+{"jobId": "8b88abda-3897-40f7-88b5-956ba5049205"}
+```
+
+说明：
+
+- `jobOrigin: "JOB_ORIGIN_CLI"` 是关键：少了它，或把同样内容发到
+  `POST /api/v1/experiment`，平台都会按「新建实验」处理并报
+  `duplicated experiment in same project`。
+- 公共池 job 的 `resourceConfigList[0]` 额外带 `approvalInfo` 与
+  `queuePriorityMode`，字段语义见「创建JOB」一节的说明。
+- 响应不保证总带 `jobId`；没有时用 `job/select` 按 `experimentId` + `configName`
+  取 `createdTime` 最新的 job。
+- 来源：2026-12 从 airsctl 二进制反推 + 本地假网关抓包，并在真实平台提交验证。
+
+---
+
+
+## 15. 停止 JOB
+
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/job/cancel
+
+方法：POST
+
+Header：
+
+|AIRS\-Token||用户Token|
+|---|---|---|
+|Airs\-Proj\-id||项目ID|
+|Airs\-Projset\-id||项目集ID|
+
+Body（`jobIds` 为数组，token/上下文也可写在 `header` 里）：
+
+```JSON
+{
+    "header": {
+        "context": {"projId": "e31a8bd7-...", "projsetId": "a7d74c82-..."},
+        "token": "<用户Token>",
+        "trace": {"id": "<uuid>"}
+    },
+    "jobIds": ["8b88abda-3897-40f7-88b5-956ba5049205"]
+}
+```
+
+说明：对应 `airsctl job stop`，可停止运行中 / 排队中 / 审批中的 job。
+
+---
+
+
+## 16. 归档 JOB
+
+URL：https://platform\-multi\.baai\.ac\.cn/api/v1/job/archive
+
+方法：POST
+
+Header / Body：与「停止JOB」完全一致，只把路径换成 `/archive`。
+
+说明：对应 `airsctl job cancel`，只归档**已结束**的 job（未结束会被平台拒绝）。
+所以 `jrun job remove` 的流程是：先 `/job/cancel` 停止并轮询到结束，再
+`/job/archive` 归档。
+
+
+## 17. 公共资源池与闲时资源
 
 - **公共队列列表**：`POST /api/v1/shared-queue/list`
 - **项目集共享队列作业计数**：`POST /api/v1/shared-queue/job-count`
@@ -385,11 +1609,10 @@ Body（`projId` / `projsetId` / `queueCategory` 只在有值时发送）：
 }
 ```
 
-提交时，`resourceConfig.queueCategory` 使用 `QUEUE_CATEGORY_PUBLIC` 或
-`QUEUE_CATEGORY_IDLE`，并复用对应队列位置字段（`queue_id`、`quota_id`、
-`shared_quota_id`、`cluster_id`、`zone_id`）。在 `airsctl experiment modify`
-的 JSON 中，`queue_category` 是 protobuf 枚举数字：`dedicated=0`、
-`public=1`、`idle=2`；jrun 负责转换。
+提交时，`resourceConfig.queueCategory` 使用枚举名 `QUEUE_CATEGORY_PUBLIC` 或
+`QUEUE_CATEGORY_IDLE`，并复用对应队列位置字段（camelCase 的 `queueId`、
+`quotaId`、`sharedQuotaId`、`clusterId`、`zoneId`）。REST 接口一律接受**枚举名**
+（`imageRegion` 同理：`"PUBLIC"`/`"PRIVATE"`），jrun 不需要再做数字转换。
 
 ### shared-queue/job-count
 
@@ -412,8 +1635,17 @@ Body（`projsetId` / `zoneId` 只在有值时发送）：
 `queueCategory` 只能是 `QUEUE_CATEGORY_PUBLIC` 或 `QUEUE_CATEGORY_IDLE`。
 
 响应：`items[]`（部分版本为 `sharedQueueJobCounts[]`），每行对应一个共享队列：
-`queue.queueId`（或 `queue.id`）标识队列，`runningCount`、`queueingCount`
-及审批计数为本项目集在该模式下的作业数。`jrun queues` 只读取 `queue.queueId`
+`queue.queueId`（或 `queue.id`）标识队列，`jobCount`、`runningCount`、
+`queueingCount`、`queueingHighCount`、`approvingCount` 为本项目集在该模式下的
+作业数；`allProjsets: true` 时统计所有项目集（2026-11-25 实测可用）。
+
+**排队任务数**（`PlatformAPI.shared_waiting_counts()`，auto 选队列和 `jrun queues`
+的 WAITING 列）：每种模式各调用一次 `allProjsets: true`，排队数 =
+max(`jobCount` − `runningCount` − `approvingCount`, `queueingCount`)。实测
+`queueingCount` 不包含处于 Scheduling 的闲时任务（本项目集 5 个 Scheduling 闲时
+任务时 idle 的 `queueingCount` 为 0、`jobCount` 为 5），公共模式下两种算法一致。
+共享资源池按 FIFO 处理，并按优先级区分（`api.shared_waiting_ahead()`）：公共任务
+（high）只排在等待中的公共任务之后，闲时任务（low）排在公共和闲时任务之后。`jrun queues` 只读取 `queue.queueId`
 和 `runningCount`；`PlatformAPI.shared_queue_budgets()`（auto 选队列和
 scheduler）把所有行的 `runningCount + queueingCount` 相加，作为该模式已占用的
 提交名额。
@@ -472,248 +1704,8 @@ auto 分配（`placement.py`）在此基础上，结合 queue/select 和 shared-
 
 ---
 
-## 6. 获取队列下开发环境
 
-- **路径**：`POST /api/v1/workspaces/select`
-- **认证**：`AIRS-Token` + `AIRS-Proj-ID` + `AIRS-Projset-ID`
-
-Body：
-
-```json
-{
-  "paging": {"page": 1, "pageSize": 10, "sort": "", "order": ""},
-  "queueId": "d357ad08-4c85-471e-9df4-4f8b30066fcb",
-  "queryStatus": [7, 1],
-  "userId": null
-}
-```
-
-响应 `items[]`：开发环境（workspace）对象，含 `name`、`status`（1=运行中）、
-`quotaDetail.resourceDetail`（资源）、`podName`、`clusterId`/`zoneId` 等。
-jrun 目前未使用此接口。
-
----
-
-## 7. 创建实验
-
-- **路径**：`POST /api/v1/experiment`
-- **认证**：`AIRS-Token` + `AIRS-Proj-ID` + `AIRS-Projset-ID`
-  (+ `AIRS-Cluster-ID` / `AIRS-Zone-ID`）
-
-jrun 实现：`PlatformAPI.create_experiment()`。要点：
-
-- `creatorId` 是必填 int64 字段，服务端不从 token 推导 —— 必须先调
-  `userinfo` 获取。
-- 必须带一个占位 `advanceConfigInfos`（config1）。jrun 首次实际提交时会
-  用目标 YAML 的当前任务列表整体替换这个占位 config；占位项只是提供
-  后续 modify 所需的平台结构模板。
-- `resourceConfigList[0]` 中的 `queueId`/`queueName`/`clusterId`/`zoneId`/
-  `acceleratorModel` 来自 `queue/select` 结果（`queue_location_info`）。
-- `experimentType` 传字符串 `"1"`。
-
-Body（jrun 实际发送的结构）：
-
-```json
-{
-  "projId": "4c5ea2c6-02c3-4c28-a874-7b638f05a8e5",
-  "projsetId": "67b36b88-c73b-4d9a-97b1-88bba474bd2f",
-  "name": "test-create-experiment",
-  "description": "",
-  "experimentType": "1",
-  "trainFrame": "PyTorch",
-  "timeType": 60000,
-  "duration": 0, "duration1": 0,
-  "codeConfig": "0",
-  "createdTime": "",
-  "delivery": false,
-  "storageInfo": [
-    {"directoryType": 5, "accessMode": 1},
-    {"directoryType": 4, "accessMode": 1},
-    {"directoryType": 2, "accessMode": 1}
-  ],
-  "advanceConfigInfos": [
-    {
-      "codeConfig": "0",
-      "configName": "config1",
-      "command": "sleep 300",
-      "hyperParameterPresent": [{"key": "ENV", "value": "ENV_VAL"}],
-      "hyperParameter": {"ENV": "ENV_VAL"},
-      "slotsPerWorker": 0,
-      "resourceConfigList": [
-        {
-          "priority": "high",
-          "queueId": "eeed1116-9721-4a5f-87d6-6daa56d5bd54",
-          "queueName": "jiuding-test_airs-test1_queue1",
-          "podRestartPolicy": "Never",
-          "restartScope": "FailedInstanceOnly",
-          "roleInfoList": [
-            {
-              "name": "Master", "replicas": 1,
-              "resourceRegion": "CUSTOMIZED_ACCELERATOR",
-              "resourceRequestDetail": {
-                "acceleratorModel": "NVIDIA_A100-SXM4-40GB",
-                "acceleratorCount": 0, "cpuCores": 2, "memGib": 2,
-                "sharedMemGib": 1, "rdmaSharedCount": 0
-              }
-            }
-          ],
-          "basicImage": "harbor.platform.baai-inner.ac.cn/library/pytorch-sshd:23.08",
-          "imageRegion": "PUBLIC",
-          "zoneId": "da27a37a-ef05-4972-873b-97dc96e62688",
-          "clusterId": "7ca8c76a-0974-4a69-a232-44e4de9254af",
-          "clusterDisplayName": "北京-大兴",
-          "zoneDisplayName": "可用区A"
-        }
-      ]
-    }
-  ],
-  "experimentId": "",
-  "creator": "于志浩",
-  "creatorId": "319833125557370885",
-  "profilerInfo": {"enabled": false, "level": "typical"},
-  "heteroType": 1,
-  "modelStorageInfo": {},
-  "flag": false
-}
-```
-
-响应：
-
-```json
-{"experimentId": "ea62a26e-2a63-43cf-9399-a15a5524139e", "experimentName": "test-create-experiment"}
-```
-
----
-
-## 8. 编辑实验
-
-- **路径**：`PUT /api/v1/experiment/{experimentId}`
-- **认证**：`AIRS-Token` + `AIRS-Proj-ID` + `AIRS-Projset-ID`
-- **来源**：2026-09 平台前端抓包（实验详情页保存）
-
-Body 结构为 `{"experimentId": ..., "createExperimentRequest": {...}}`，其中
-`createExperimentRequest` 就是完整的实验对象（结构与创建接口的 body 基本一致，
-外加 `experimentId`、`createdTime`、`updatedTime`、`totalJobCount`、
-`projsetName`/`projName` 等回显字段），改哪里就整体提交哪里：
-
-```json
-{
-  "experimentId": "c347c52e-5772-4cfc-b03b-cf3b0499f79e",
-  "createExperimentRequest": {
-    "experimentId": "c347c52e-5772-4cfc-b03b-cf3b0499f79e",
-    "experimentName": "test-job",
-    "description": "",
-    "trainFrame": "PyTorch",
-    "restartPolicy": "Never",
-    "advanceConfigInfos": [
-      {
-        "configName": "config1",
-        "command": "sleep 360",
-        "resourceConfigList": ["...同创建接口..."]
-      }
-    ],
-    "creatorId": "310419076713283592",
-    "projsetId": "00b35824-fc96-4e8b-ba38-5c9ef2acadd0",
-    "projId": "2d440447-1c37-4a90-9ced-86ea7db203fc",
-    "experimentType": 1
-  }
-}
-```
-
-注意：这是**全量替换**语义 —— `advanceConfigInfos` 会被 body 中的列表整体覆盖，
-所以「删除实验里的某个 config」也可以通过此接口提交不含该 config 的列表实现。
-jrun 的 `PlatformClient.modify_configs()` 通过 `airsctl experiment modify -f`
-实现同样的全量替换：每次 submit 只写入当前选中的 config，并在同一次
-modify 成功后用 `run_config()` 逐个执行 `airsctl job run`（输出中找不到 job
-ID 视为失败）。被省略的 config 会从 experiment 工作集移除，但不会因此
-stop/cancel 已经启动的 job；只有被覆盖（同名重新提交）的任务会在 modify 之前
-由 `tracking.release_job` 通过 `airsctl job stop` 停止旧 job。job ID 和历史
-状态由本地 `.jrun/jobs.json` 维护。`remove_configs()` 仍保留给显式的
-`jrun job remove` 生命周期操作，submit 本身不会调用它；remove 会先 `job stop`
-仍在进行中的 job 并等待其结束，再 `job cancel` 归档（cancel 只对已结束的 job 生效）。
-
-airsctl 侧的数据格式：`airsctl experiment list -e <id>` / `-N <name>` 返回的
-是**裸的 snake_case 实验文档**（顶层直接是 `experiment_id`、
-`experiment_name`、`advance_config_infos`、`resource_config_list`、
-`role_info_list` 等，没有 `data` 包装，已实测确认），`experiment modify -f`
-也接受同样的 snake_case 文档。因此 `platform.py` 只处理 snake_case；这里的
-camelCase 字段名只适用于 REST API。按名称查找时 jrun 要求返回文档的
-`experiment_name` 与请求名称精确一致。
-
-因此，使用 jrun 的 experiment 应视为当前 YAML 的专属容器；共享 experiment
-会在每次 submit 时被完整替换。
-
----
-
-## 9. 删除实验
-
-- **路径**：`POST /api/v1/experiment/delete`
-- **认证**：`AIRS-Token` + `AIRS-Proj-ID` + `AIRS-Projset-ID`
-- **来源**：2026-09 平台前端抓包（实验管理列表页删除操作）
-
-Body（支持批量）：
-
-```json
-{
-  "experimentItems": [
-    {
-      "experimentId": "c347c52e-5772-4cfc-b03b-cf3b0499f79e",
-      "experimentName": "test-job",
-      "creatorId": "310419076713283592",
-      "archive": 1
-    }
-  ]
-}
-```
-
-> **注意**：body 中 `"archive": 1` 表明平台侧是「归档」语义而非物理删除
-> （前端「实验管理」页有 `archive=false` 查询参数）。对已提交 job 的影响
-> 未实测确认，`jrun experiment delete` 的命令 help 中向用户注明了归档语义。
-
-jrun 实现：`PlatformAPI.delete_experiment()`（`jrun experiment delete`）。
-`creatorId` 为必填字段，服务端不从 token 推导，调用前经 `userinfo` 解析
-（同 `create_experiment`）。projset 上下文缺省时回落到账号第一个已加入的
-projset（同 `job_snapshots` 的 `_default_projset_id`）。
-
----
-
-## 10. 任务明细（资源利用率快照）
-
-- **路径**：`POST /api/v1/job-snapshots/select`
-- **认证**：`AIRS-Token` + `AIRS-Proj-ID` + `AIRS-Projset-ID`（projset 作用域，缺省 403）
-
-Body：
-
-```json
-{
-  "paging": {"page": 1, "pageSize": 10, "sort": "", "order": ""},
-  "timeBegin": 1788192000000,
-  "timeEnd": 1788537599000,
-  "projsetId": null,
-  "projId": "4c5ea2c6-02c3-4c28-a874-7b638f05a8e5",
-  "queueIds": [],
-  "clusterIds": ["7ca8c76a-0974-4a69-a232-44e4de9254af"],
-  "zoneIds": ["da27a37a-ef05-4972-873b-97dc96e62688"],
-  "ownerName": "luna-openclaw"
-}
-```
-
-`timeBegin` / `timeEnd` / `ownerName` 可选。jrun 实现：`job_snapshots()` /
-`job_snapshots_all()`（自动翻页）。
-
-响应 `items[]`，关键字段：
-
-- `jobId` / `ownerName` / `ownerType`（job 或 workspace）/ `queueName`
-- `state` / `stateName`：`1=Running`、`4=Cancelled` 等（与 job/select 的
-  State 码一致）
-- `beginTime` / `endTime`（毫秒时间戳字符串）
-- `acceleratorType` / `acceleratorReq` / `acceleratorUtil` / `fbmemUtil` /
-  `cpuReq` / `cpuUtil` / `memReqGib` / `memUtil` —— 利用率字段，
-  `jrun gpu-usage` 的数据来源；`-1` 表示无数据（如无卡任务）
-
----
-
-## 11. 任务运行时环境变量（实测）
+## 18. 任务运行时环境变量（实测）
 
 2026-11-24 用一个探测任务实测：jrun 提交到闲时 `Public-Pool-NVIDIA-V100`，单节点、
 0 卡，镜像 `harbor.baai.ac.cn/llm-safety-center/enviroments:agents-v1.0.0`，
@@ -734,7 +1726,7 @@ Body：
 | `PET_MASTER_ADDR` / `PET_MASTER_PORT` | 同 `MASTER_ADDR` / `MASTER_PORT`，供 torchrun 使用 |
 | `PET_NPROC_PER_NODE` | `auto`：不写 `--nproc_per_node` 时 torchrun 按可见 GPU 数启动进程 |
 | `NVIDIA_VISIBLE_DEVICES` | 0 卡任务实测为 `all` |
-| `PATH` | 前置 `/client-tools`（内含 `airsctl`） |
+| `PATH` | 前置 `/client-tools` |
 
 jrun 写入的变量也会出现在任务环境中（实测）：config 的 `envs:` 写入
 `hyper_parameter`，平台把它们作为环境变量注入；`queue_name: auto` 分配后的任务
@@ -746,26 +1738,36 @@ jrun 写入的变量也会出现在任务环境中（实测）：config 的 `env
 
 ---
 
+
 ## 附：jrun 接口使用对照表
 
-| 接口 | jrun 模块/函数 | 用途 |
-|---|---|---|
-| `POST /users/token/exchange` | `api.py` `exchange_token` / `compute_signature` | AK/SK 换 Token |
-| `GET /users/token/userinfo` | `api.py` `get_userinfo` | 取 `creatorId`（建实验前） |
-| `POST /projsets/select-joined` | `api.py` `list_joined_projsets` / `resolve_project_context` | projset 上下文补全；`project_set_name`/`project_name` → ID |
-| `POST /queue/select` | `api.py` `list_queues` / `list_category_queues` / `find_queue` / `queue_free_resources`；`placement.py` `collect_candidates` | `jrun queues`、队列名→ID 解析、空闲配额、auto 选队列的专属候选 |
-| `POST /shared-queue/list` | `api.py` `list_shared_queues` / `list_category_queues`；`placement.py` `collect_candidates` | 公共/闲时队列与卡型、配额、集群/可用区查询、auto 选队列的共享候选 |
-| `POST /shared-queue/job-count` | `api.py` `list_shared_queue_job_counts` / `shared_queue_budgets` | 公共/闲时项目运行数和排队数；auto 选队列和 scheduler 的剩余提交名额 |
-| `POST /shared-queue/config` | `api.py` `shared_queue_limits` / `shared_queue_budgets` | 公共/闲时项目集上限；剩余提交名额 |
-| `POST /job/select` | `api.py` `experiment_jobs` / `experiment_jobs_all` | `jrun experiment jobs`（按实验过滤；按队列过滤未使用） |
-| `POST /workspaces/select` | 未使用 | — |
-| `POST /experiment` | `api.py` `create_experiment` | `jrun experiment create` / submit 自动建实验 |
-| `PUT /experiment/{id}` | 未使用（config 工作集走 `PlatformClient.modify_configs` + airsctl `experiment modify`） | 全量编辑实验 |
-| `POST /experiment/delete` | `api.py` `delete_experiment` | `jrun experiment delete`（归档语义） |
-| `POST /job-snapshots/select` | `api.py` `job_snapshots` / `job_snapshots_all` | `jrun gpu-usage` |
+| 接口 | 原始方法（`jiuding/rest.py`） | jrun 逻辑（`api.py` 等） | 用途 |
+|---|---|---|---|
+| `POST /users/token/exchange` | `exchange_token` / `compute_signature` | — | AK/SK 换 Token |
+| `GET /users/token/userinfo` | `get_userinfo` | `_current_user` / `whoami` | 取 `creatorId`（建/删实验前）；`jrun login` 校验；`jrun whoami`；远程服务以调用者 token 验证身份 |
+| `POST /projsets/select-joined` | `projsets_select_joined` | `list_joined_projsets` / `resolve_project_context` / `whoami` | projset 上下文补全；`project_set_name`/`project_name` → ID；远程服务检查调用者是否已加入项目集 |
+| `POST /queue/select` | `queue_select` | `list_queues` / `list_category_queues` / `find_queue` / `queue_free_resources`；`placement.py` `collect_candidates` | `jrun queues`、队列名→ID 解析、空闲配额、调度策略、auto 选队列的专属候选 |
+| `POST /shared-queue/list` | `shared_queue_list` | `list_shared_queues` / `list_category_queues`；`placement.py` `collect_candidates` | 公共/闲时资源池与卡型、配额、集群/可用区、auto 选队列的共享候选；远程服务以调用者 token（idle 视角）检查资源池可见性 |
+| `POST /shared-queue/job-count` | `shared_queue_job_count` | `list_shared_queue_job_counts` / `shared_queue_budgets` / `shared_waiting_counts` | 本项目集运行/排队数（RUN 列、剩余提交名额）；所有项目集的排队数（WAITING 列、auto 避开 FIFO 排队） |
+| `POST /shared-queue/config` | `shared_queue_config` | `shared_queue_limits` / `shared_queue_budgets` | 公共/闲时项目集上限；剩余提交名额 |
+| `POST /job/cancel` | `job_cancel` | `cancel_job` | `PlatformClient.job_stop()`（`jrun job stop`、覆盖前停止旧 job） |
+| `POST /job/archive` | `job_archive` | `archive_job` | `PlatformClient.job_cancel()`（`jrun job remove` 归档已结束的 job） |
+| `POST /job/select` | `job_select` | `experiment_jobs` / `experiment_jobs_all`（按实验）；`queue_waiting_count`（按队列）；`job_info`（按 `jobId`）；`find_started_job` | `jrun experiment jobs`；`job status` 状态刷新；专属队列排队数（WAITING 列、auto 避开 FIFO 排队） |
+| `POST /workspaces/select` | 未使用 | — | — |
+| `POST /experiment` | `experiment_create` | `create_experiment` | `jrun experiment create` / submit 自动建实验（含 `storageInfo`） |
+| `POST /job` | `job_create` | `start_job` | `PlatformClient.run_config()`：启动实验里已安装的一个 config（`jobOrigin: JOB_ORIGIN_CLI`） |
+| `POST /experiment/select` | `experiment_select` | `get_experiment` / `list_experiments` / `find_experiment_by_name` | `jrun experiment list`、按名称查实验、submit 读取实验文档（一次） |
+| `PUT /experiment/{id}` | `experiment_update` | `update_experiment` | `PlatformClient.modify_configs` 全量替换 `advanceConfigInfos`；`remove_configs` 删除 config |
+| `POST /approval/project-ownership/tree` | `approval_ownership_tree` | `ownership_tree` / `ownership_items` / `resolve_ownership` | `jrun ownership`；submit 时把 `run_options.ownership` 解析成 `approvalInfo.ownership`；远程服务校验审批事项 |
+| `POST /experiment/delete` | `experiment_delete` | `delete_experiment` | `jrun experiment delete`（归档语义） |
+| `POST /job-snapshots/select` | `job_snapshots_select` | `job_snapshots` / `job_snapshots_all` | `jrun gpu-usage` |
 
-认证来源优先级（`api.py` `_resolve_token`）：`AIRS_AK`/`AIRS_SK` 环境变量 →
-`~/.jrun/auth.json`（`jrun login`）→ `/etc/accesskey/{user-ak,user-sk}`
-（base64，k8s secret 挂载）→ `/tmp/.airs/.token`（airsctl 缓存，直接用）。
+认证来源优先级（`jiuding/rest.py` `_resolve_token`）：`token=` 参数 / `AIRS_TOKEN`
+环境变量（现成 token，直接用；远程服务以此让 jrun 以调用者身份查询）→
+`AIRS_AK`/`AIRS_SK` 环境变量 → `~/.jrun/auth.json`（`jrun login`）→
+`/etc/accesskey/{user-ak,user-sk}`（base64，k8s secret 挂载）→ `/tmp/.airs/.token`
+（九鼎 pod 上的旧 token 缓存，直接用；`LEGACY_TOKEN_FILE`）。由 AK/SK 换得的 token
+记录 `expiresIn`，在到期前 5 分钟重新换取（长期运行的进程，如远程服务）；
+直接使用的 token 不做过期处理。
 
 HTTP 实现注意：一律绕过环境代理（`ProxyHandler({})`），否则平台访问会失败。

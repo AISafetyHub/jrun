@@ -1,6 +1,6 @@
 ---
 name: jrun-workflow
-description: Use this skill when a user asks to create, edit, explain, validate, preview, submit, monitor, stop, remove, or troubleshoot jrun jobs and YAML configurations for airsctl, including single jobs, grid searches, multi-node jobs, local runs, automatic queue placement by free cards (queue_name: auto), experiments, queues, and tracked job lifecycle operations. Also trigger for Chinese requests such as 创建、提交、查询、停止或删除 jrun 任务, 自动选队列/哪里有空卡.
+description: Use this skill when a user asks to create, edit, explain, validate, preview, submit, monitor, stop, remove, or troubleshoot jrun jobs and YAML configurations for the jiuding platform, including single jobs, grid searches, multi-node jobs, local runs, automatic queue placement by free cards (queue_name: auto), experiments, queues, and tracked job lifecycle operations. Also trigger for Chinese requests such as 创建、提交、查询、停止或删除 jrun 任务, 自动选队列/哪里有空卡.
 ---
 
 # jrun Workflow
@@ -44,6 +44,10 @@ Identify the requested operation and its scope:
   use `queue_name: auto` (section 3) instead of picking one queue yourself.
 - **Observe or inspect**: use tracked-job status, experiment listing, queue
   capacity, or GPU usage.
+- **Public pool without public permission**: if the user's account cannot
+  submit to the public pool but a jrun remote-submission service is
+  available, add a top-level `remote:` block (see "Remote submission" below);
+  do not ask for or use someone else's AK/SK.
 - **Stop or remove**: resolve the exact job/search and explain the cleanup
   scope before asking for confirmation.
 
@@ -87,18 +91,19 @@ jrun queues --ids
 `jrun queues` lists each shared pool under both `public` and `idle` (same pool,
 different submission mode and RUN/LIMIT). With `queue_name: auto` there is no
 need to choose a queue from this list first; use it to explain a placement
-(compare the FREE and RUN/LIMIT columns). `--proj-id`/`--projset-id` on
+(compare the FREE, RUN/LIMIT, and WAITING columns). WAITING counts jobs
+already queued ahead of a new one; a queue with free cards but WAITING > 0
+will not start a new job right away (FIFO scheduling). `--proj-id`/`--projset-id` on
 `queues`, `gpu-usage`, `experiment jobs`, and `experiment delete` default to no
 project and an auto-detected joined project set.
 
 Use `jrun login` only when credentials are needed and unavailable. Credentials
 may also come from `AIRS_AK`/`AIRS_SK`, `~/.jrun/auth.json`, a platform-pod
-access-key mount, or the airsctl token cache. Never inspect or echo the secret
-values themselves.
+access-key mount, or the token cache jiuding pods leave in `/tmp/.airs/.token`.
+Never inspect or echo the secret values themselves.
 
-Run jrun/airsctl subprocesses with `http_proxy` and `https_proxy` unset in
-the documented jiuding environment; scope the change to the command or current
-shell and do not alter the user's shell profile.
+jrun talks to the platform over HTTPS and bypasses `http_proxy`/`https_proxy`
+for those requests, so no proxy change is needed.
 
 ### 3. Build or update the configuration
 
@@ -120,7 +125,9 @@ only warns when it is missing). jrun finds the experiment by exact name or
 creates it. Only `name` is required. Optional job defaults are `image`,
 `image_region`, `project_set_name`, `project_name`, `region_name`,
 `zone_name`, `queue_name`, and `queue_category`; experiment-level settings
-include `description`, `train_frame`, `restart_policy`, and `storage_info`.
+include `description`, `train_frame`, `restart_policy`, and `mounts`
+(`{home, project, projset}`: `rw`/`ro`/`false`, default all `rw`; raw
+`storage_info` is rejected).
 Job-level values always override the experiment defaults. When the experiment
 must be created, jrun builds the placeholder config from the first job's image
 and resolved resource names.
@@ -130,7 +137,7 @@ project, region, zone, and queue IDs via the platform API (this needs credential
 overrides the experiment defaults. Set `queue_category: public` or `idle` for
 shared queues (their `priority` is fixed: public only `high`, idle only
 `low`; leave `priority` unset and jrun writes the required value), and use `run_options` for public queue duration, priority mode,
-usage description, and checkpointing. `region_name` and `zone_name` can be set
+usage description (at least 50 non-whitespace characters), checkpointing, and the approval item ID. `region_name` and `zone_name` can be set
 per job. Set `queue_name: local` only for local debugging. A local grid run executes
 only its first expanded job, so prefer a single `job:` when validating one
 command locally. For multi-node jobs list the node roles in
@@ -140,8 +147,13 @@ may override them. `resource_config.worker` is removed and rejected.
 
 Unknown keys in `job:` or `search.job_template:` are rejected as typos; put raw
 platform fields under `platform_overrides:`. `run_options` accepts only
-`duration_hours`, `queue_priority_mode` (`normal`/`high`), `usage_desc`, and
-`enable_checkpoint` (the old `submission:` alias is rejected).
+`duration_hours`, `queue_priority_mode` (`normal`/`high`), `usage_desc`,
+`enable_checkpoint`, and `ownership` (the old `submission:` alias is rejected).
+Public queues require all of `duration_hours`, `queue_priority_mode`,
+`usage_desc` (>= 50 non-whitespace characters) and `ownership`; `duration_hours` over 72 also
+needs `queue_priority_mode: high`. `ownership` is an approval item ID from
+`jrun ownership` (审批事项 / 所属项目) — run it to list the account's items,
+with `--tree` for the hierarchy and `--json` for machine-readable output.
 
 Use `commands` for a newline-separated list or `command` for one command.
 Because newline-separated shell commands are not inherently fail-fast, use one
@@ -162,7 +174,9 @@ names (`project_set_name`, `project_name`, `region_name`, `zone_name`) filter
 the candidate queues. Lists require `queue_name: auto`; roles of an auto job
 must not override the accelerator fields; a job's cards are
 `accelerator_count` x total role replicas. If `public` is listed,
-`run_options` must satisfy public-queue requirements. Details, placement
+`run_options` must satisfy public-queue requirements. Queues with jobs
+already waiting ahead (FIFO) are not used to start a job immediately, even
+when they show free cards. Details, placement
 rules, and an example are in
 [references/config-patterns.md](references/config-patterns.md).
 
@@ -177,6 +191,33 @@ When writing an auto config:
   `$$JRUN_ACCELERATOR_COUNT`, `$$JRUN_ACCELERATOR_MODEL`, `$$JRUN_QUEUE_NAME`.
 - `cpu_cores`/`mem_gib`/`shared_mem_gib` are shared by every pair; size them for
   the largest pair and say so.
+
+#### Remote submission
+
+A top-level `remote:` block sends some jobs to a jrun remote-submission
+service, which submits them with its own account (typically one allowed to use
+the public pool):
+
+```yaml
+remote:
+  url: https://jrun-svc.example.com   # ask the user; never guess the URL
+  categories: [public]                # default: only public jobs go remote
+```
+
+- Routing happens after auto placement: a job whose final category is listed
+  goes remote, every other job is submitted locally. Dry-run shows a `Route:`
+  line per job; show it to the user.
+- Remote jobs need `project_set_name` (job or experiment level). The service
+  checks the user's own token: the account must be active, must have joined
+  that project set, and must see the target pool as idle.
+- The service only accepts a restricted config. It rejects
+  `platform_overrides`, `code`/`git_*`, `dataset`, `model_storage_*`, and
+  `image_region: PRIVATE`. It names the experiment `<alias>-<name>` and turns
+  `mounts.home` off. Expect remote jobs not to see the user's home directory;
+  keep code and data under project or projset storage.
+- Remote jobs are tracked with the service URL. `jrun job status/stop/remove`
+  work on them through the service; the user's own key cannot stop them
+  directly on the platform.
 
 ### 4. Preview and validate
 
@@ -368,8 +409,12 @@ operators. Prefer environment entries over credentials embedded in commands.
 - **Experiment creation fails on `creatorId`**: the platform requires the
   numeric user ID in the request; jrun fills it from `userinfo` automatically,
   so this indicates an auth/account problem — re-login.
-- **Proxy/airsctl failure**: retry with `http_proxy` and `https_proxy` unset
-  for that command.
+- **Missing or unknown `run_options.ownership`**: run `jrun ownership` and
+  show the user the `ID  department/special/module/item` list; the error text
+  already includes it. Never invent an ID.
+- **Job will not stop**: `jrun job stop` posts to the platform's `job/cancel`;
+  a job that already ended cannot be stopped (only archived), and
+  `jrun job remove` handles that automatically.
 - **Undefined variable or YAML error**: identify the exact field, fix it, and
   rerun dry-run.
 - **Duplicate job name**: show the existing status and offer skip or explicit
@@ -391,6 +436,16 @@ operators. Prefer environment entries over credentials embedded in commands.
   `jrun queues`; offer adding `dedicated` or waiting, as in section 5.
 - **Old job could not be stopped on overwrite**: check it with
   `jrun job status <name>`, stop it explicitly, then resubmit.
+- **Remote service errors**: HTTP 401 means the user's own credentials are
+  invalid or expired. HTTP 403 explains which check failed: project set not
+  served or not joined, pool not visible, or a field that is not allowed.
+  Fix the config or ask the service operator; do not work around it. If the
+  service is unreachable, status shows a warning and remote jobs keep their
+  last known status.
+- **Running jrun outside a jiuding pod**: as long as credentials are
+  available (`jrun login`, `AIRS_AK`/`AIRS_SK`, or `/etc/accesskey`) every
+  platform call works directly; no gateway or project-context variables are
+  needed.
 
 ## Completion checklist
 

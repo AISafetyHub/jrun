@@ -186,6 +186,36 @@ class TestExtractPlatformIds:
             "zoneName": "dx-calc1-zonea",
         }
 
+    def test_rest_camelcase_job_row(self):
+        # Regression: job/select returns creatorId/projName/... (camelCase);
+        # requiring snake_case userId dropped the platform context, so the
+        # submitted job lost its URL in `jrun job status`.
+        data = {
+            "id": "8b88abda-3897-40f7-88b5-956ba5049205",
+            "status": "Running",
+            "projId": "e31a8bd7-5c5e-47d5-a070-4ab934bff3c9",
+            "projsetId": "a7d74c82-9265-41a6-a5c8-9828efde24ae",
+            "creatorId": "319832320808853520",
+            "projsetName": "baai-safety",
+            "projName": "baai-safety_research",
+            "clusterName": "dx-calc1",
+            "zoneName": "dx-calc1-zonea",
+        }
+        assert Project.extract_platform_ids(data) == {
+            "projsetId": "a7d74c82-9265-41a6-a5c8-9828efde24ae",
+            "projId": "e31a8bd7-5c5e-47d5-a070-4ab934bff3c9",
+            "userId": "319832320808853520",
+            "projsetName": "baai-safety",
+            "projectName": "baai-safety_research",
+            "clusterName": "dx-calc1",
+            "zoneName": "dx-calc1-zonea",
+        }
+
+    def test_rest_storage_info_user_id(self):
+        data = {"projsetId": "ps", "projId": "p",
+                "storageInfo": [{"directoryType": 5, "userId": "319832320808853520"}]}
+        assert Project.extract_platform_ids(data)["userId"] == "319832320808853520"
+
     def test_no_storage(self):
         assert Project.extract_platform_ids({}) is None
         assert Project.extract_platform_ids({"storage_info": []}) is None
@@ -238,3 +268,41 @@ class TestTrackerExperimentId:
         tracker = project.load_tracker()
         assert tracker["jobs"]["old-id"]["name"] == "pending"
         assert tracker["jobs"][ids[0]]["replace_job_id"] == "old-id"
+
+
+class TestRemoteTracking:
+    ROWS = [{"job_id": "r-1", "name": "a", "params": {"x": 1}, "status": "Submitted",
+             "experiment_id": "reid", "experiment_name": "u-exp"},
+            {"job_id": "queued-abc", "name": "b", "status": "Queued"}]
+
+    def test_record_search_entries_with_remote_url(self, project):
+        project.record_remote_jobs("s", "c.yaml", self.ROWS, "http://svc")
+        tracker = project.load_tracker()
+        assert tracker["searches"]["s"]["job_ids"] == ["r-1", "queued-abc"]
+        entry = tracker["jobs"]["r-1"]
+        assert entry["remote"] == "http://svc"
+        assert (entry["experiment_id"], entry["experiment_name"]) == ("reid", "u-exp")
+        assert entry["params"] == {"x": 1}
+        assert tracker["jobs"]["queued-abc"]["status"] == "Queued"
+
+    def test_keeps_local_jobs_of_the_same_search(self, project):
+        project.record_search("s", "c.yaml", [{"job_id": "loc-1", "name": "c"},
+                                              {"job_id": "loc-2", "name": "a"}])
+        project.record_remote_jobs("s", "c.yaml", self.ROWS[:1], "http://svc")
+        # local 'c' kept, same-name local 'a' leaves the search list
+        assert project.load_tracker()["searches"]["s"]["job_ids"] == ["loc-1", "r-1"]
+
+    def test_single_job_has_no_search(self, project):
+        project.record_remote_jobs(None, "c.yaml", self.ROWS[:1], "http://svc")
+        tracker = project.load_tracker()
+        assert tracker["searches"] == {}
+        assert tracker["jobs"]["r-1"]["search_name"] is None
+
+    def test_replace_job_id_keeps_position(self, project):
+        project.record_remote_jobs("s", "c.yaml", self.ROWS, "http://svc")
+        project.replace_job_id("queued-abc", "real-2", {"status": "Pending"})
+        tracker = project.load_tracker()
+        assert tracker["searches"]["s"]["job_ids"] == ["r-1", "real-2"]
+        assert tracker["jobs"]["real-2"]["status"] == "Pending"
+        assert tracker["jobs"]["real-2"]["remote"] == "http://svc"
+        assert "queued-abc" not in tracker["jobs"]

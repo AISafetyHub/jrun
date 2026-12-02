@@ -1,11 +1,12 @@
 import pytest
 
-from jrun.models import (ACTIVE_STATUSES, STOPPABLE_STATUSES, TERMINAL_STATUSES,
+from jrun.models import (mount_entries, mount_entries_rest, normalize_mounts,
+                         ACTIVE_STATUSES, STOPPABLE_STATUSES, TERMINAL_STATUSES,
                          ExperimentSpec, Job, JobTarget, ResourceConfig,
                          RoleConfig, RunOptions, job_target,
                          normalize_image_region, normalize_queue_categories,
                          normalize_queue_category, queue_category_alias,
-                         queue_category_value, total_replicas, validate_job)
+                         total_replicas, validate_job)
 
 
 class TestStatuses:
@@ -37,11 +38,6 @@ class TestQueueCategory:
         with pytest.raises(ValueError, match="unknown queue_category"):
             normalize_queue_category("shared")
 
-    def test_platform_values(self):
-        assert queue_category_value("dedicated") == 0
-        assert queue_category_value("public") == 1
-        assert queue_category_value("idle") == 2
-
     def test_alias(self):
         assert queue_category_alias(None) == "dedicated"
         assert queue_category_alias("QUEUE_CATEGORY_PUBLIC") == "public"
@@ -58,17 +54,56 @@ class TestImageRegion:
 
 
 class TestRunOptions:
+    DESC = "run a public-queue evaluation benchmark for the safety team"
+
     def test_normalizes_and_validates_public(self):
         options = RunOptions.from_dict({
             "duration_hours": 12, "enable_checkpoint": True,
-            "queue_priority_mode": "NORMAL", "usage_desc": "benchmark",
+            "queue_priority_mode": "NORMAL", "usage_desc": self.DESC,
+            "ownership": 366,
         })
         assert options.to_dict()["queue_priority_mode"] == "normal"
+        assert options.to_dict()["ownership"] == "366"
         options.validate_for_category("public")
 
     def test_public_requires_fields(self):
-        with pytest.raises(ValueError, match="duration_hours, usage_desc, queue_priority_mode"):
+        with pytest.raises(ValueError,
+                           match="duration_hours, usage_desc, queue_priority_mode, ownership"):
             RunOptions().validate_for_category("public")
+
+    def test_public_requires_ownership(self):
+        options = RunOptions(duration_hours=1, usage_desc=self.DESC,
+                             queue_priority_mode="normal")
+        with pytest.raises(ValueError, match="ownership"):
+            options.validate_for_category("public")
+
+    def test_usage_desc_counts_non_whitespace_characters(self):
+        options = RunOptions(duration_hours=1, usage_desc="用" * 49,
+                             queue_priority_mode="normal", ownership="366")
+        with pytest.raises(ValueError, match="at least 50 non-whitespace characters"):
+            options.validate_for_category("public")
+        options.usage_desc = "用" * 50
+        options.validate_for_category("public")
+
+    def test_usage_desc_spaces_do_not_count(self):
+        # Regression: the platform counts non-whitespace characters, so a
+        # 52-character description with 10 spaces (44 counted) is rejected.
+        options = RunOptions(
+            duration_hours=1, ownership="366", queue_priority_mode="normal",
+            usage_desc="smoke test of the shared public pool submission path")
+        with pytest.raises(ValueError, match="got 44"):
+            options.validate_for_category("public")
+
+    def test_long_duration_requires_high_priority(self):
+        options = RunOptions(duration_hours=73, usage_desc=self.DESC,
+                             queue_priority_mode="normal", ownership="366")
+        with pytest.raises(ValueError, match="requires queue_priority_mode: high"):
+            options.validate_for_category("public")
+        options.queue_priority_mode = "high"
+        options.validate_for_category("public")
+        options.duration_hours = 72
+        options.queue_priority_mode = "normal"
+        options.validate_for_category("public")
 
     def test_dedicated_and_idle_need_nothing(self):
         RunOptions().validate_for_category(None)
@@ -209,6 +244,35 @@ class TestExperimentSpec:
         with pytest.raises(ValueError, match="unknown image_region"):
             ExperimentSpec.from_dict({"name": "e", "image_region": "INTERNAL"})
 
+    def test_storage_info_rejected_for_mounts(self):
+        with pytest.raises(ValueError, match="storage_info: use mounts"):
+            ExperimentSpec.from_dict({"name": "e", "storage_info": []})
+
+    def test_mounts_normalized(self):
+        spec = ExperimentSpec.from_dict({"name": "e", "mounts": {
+            "home": "RW", "project": False, "projset": "ro"}})
+        assert spec.mounts == {"home": "rw", "project": False, "projset": "ro"}
+        assert ExperimentSpec.from_dict({"name": "e"}).mounts is None
+        assert normalize_mounts({"project": "false", "projset": True}) == {
+            "project": False, "projset": "rw"}
+
+    @pytest.mark.parametrize("mounts, message", [
+        ({"data": "rw"}, "unknown mount 'data'"),
+        ({"home": "write"}, "expected rw, ro, or false"),
+        (["home"], "must be a mapping"),
+    ])
+    def test_mounts_invalid(self, mounts, message):
+        with pytest.raises(ValueError, match=message):
+            ExperimentSpec.from_dict({"name": "e", "mounts": mounts})
+
+    def test_mount_entries(self):
+        # Unset: every default directory read-write, platform order.
+        assert mount_entries(None) == [(5, 1), (4, 1), (2, 1)]
+        assert mount_entries({"project": False, "projset": "ro"}) == [(5, 1), (2, 0)]
+        assert mount_entries({"home": False, "project": False, "projset": False}) == []
+        assert mount_entries_rest({"home": False, "project": False}) == [
+            {"directoryType": 2, "accessMode": 1}]
+
     def test_roundtrip(self):
         original = {
             "name": "exp", "image": "img:1", "image_region": "PRIVATE",
@@ -334,7 +398,9 @@ class TestAutoQueue:
 class TestCategoryPriority:
     """Public accepts only priority high, idle only low (platform-enforced)."""
 
-    OPTIONS = RunOptions(duration_hours=1, usage_desc="u", queue_priority_mode="normal")
+    OPTIONS = RunOptions(duration_hours=1, ownership="366",
+                         usage_desc="public queue evaluation benchmark run for the safety research team",
+                         queue_priority_mode="normal")
 
     def _job(self, **rc):
         return Job(name="j", run_options=self.OPTIONS,
@@ -345,8 +411,7 @@ class TestCategoryPriority:
             validate_job(self._job(queue_category="idle", priority="high"), None)
         with pytest.raises(ValueError, match="public queues only accept priority high"):
             validate_job(self._job(queue_category="public", priority="low"), None)
-        auto = Job(name="j", run_options=RunOptions(duration_hours=1, usage_desc="u",
-                                                    queue_priority_mode="normal"),
+        auto = Job(name="j", run_options=self.OPTIONS,
                    resource_config=ResourceConfig(
                        queue_name="auto", queue_category=["public", "idle"],
                        accelerator_model="A", accelerator_count=1, priority="high"))
@@ -360,3 +425,39 @@ class TestCategoryPriority:
         validate_job(self._job(queue_category="idle"), None)
         validate_job(self._job(queue_category="public"), None)
         validate_job(self._job(queue_category="dedicated", priority="low"), None)
+
+
+class TestRemoteSpec:
+    def test_defaults_to_public(self):
+        from jrun.models import PUBLIC, RemoteSpec
+        spec = RemoteSpec.from_dict({"url": "https://svc:8443/"})
+        assert spec.url == "https://svc:8443"
+        assert spec.categories == (PUBLIC,)
+
+    def test_categories_normalized(self):
+        from jrun.models import IDLE, PUBLIC, RemoteSpec
+        spec = RemoteSpec.from_dict({"url": "http://svc", "categories": ["public", "idle"]})
+        assert spec.categories == (PUBLIC, IDLE)
+
+    @pytest.mark.parametrize("data, message", [
+        ({"url": "svc:8080"}, "http"),
+        ({}, "http"),
+        ("http://svc", "mapping"),
+        ({"url": "http://svc", "token": "x"}, "unknown field"),
+        ({"url": "http://svc", "categories": ["vip"]}, "queue_category"),
+    ])
+    def test_invalid(self, data, message):
+        from jrun.models import RemoteSpec
+        with pytest.raises(ValueError, match=message):
+            RemoteSpec.from_dict(data)
+
+    def test_routes_by_effective_category(self):
+        from jrun.models import RemoteSpec
+        remote = RemoteSpec.from_dict({"url": "http://svc"})
+        spec = ExperimentSpec(name="e", queue_name="pool", queue_category="public")
+        public = Job(name="a")
+        idle = Job(name="b", resource_config=ResourceConfig(queue_category="idle"))
+        local = Job(name="c", resource_config=ResourceConfig(queue_name="local"))
+        assert remote.routes(public, spec)          # experiment default: public
+        assert not remote.routes(idle, spec)        # job-level category wins
+        assert not remote.routes(local, spec)       # local runs never go remote

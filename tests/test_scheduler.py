@@ -273,3 +273,44 @@ class TestSchedulerSlots:
         scheduler.run_loop()
         scheduler.platform.run_config.assert_called_once()
         assert any("trying anyway" in str(c) for c in scheduler._log.call_args_list)
+
+
+class TestPlatformContext:
+    def test_context_persisted_and_applied(self, tmp_path, monkeypatch):
+        import json
+        jrun_dir = tmp_path / ".jrun"
+        jrun_dir.mkdir()
+        scheduler = Scheduler(jrun_dir, "s", "exp", "eid", 0, 5,
+                              platform_context=("p1", "ps1"))
+        assert scheduler.platform.context == ("p1", "ps1")
+        with patch("subprocess.Popen") as popen:
+            popen.return_value.pid = 123
+            scheduler.start([])
+        args = json.loads(scheduler._args_file.read_text())
+        assert args["platform_context"] == ["p1", "ps1"]
+        assert "airsctl_context" not in args
+
+    def test_args_file_round_trip(self, tmp_path, scheduler):
+        import json
+        scheduler.platform_context = ("p1", "ps1")
+        with patch("subprocess.Popen") as popen:
+            popen.return_value.pid = 7
+            scheduler.start([])
+        rebuilt = Scheduler.from_args_file(scheduler._args_file)
+        assert rebuilt.platform_context == ("p1", "ps1")
+
+    def test_legacy_args_file_still_applies_the_context(self, tmp_path):
+        import json
+        args_file = tmp_path / "args.json"
+        args_file.write_text(json.dumps({
+            "jrun_dir": str(tmp_path), "search_name": "s", "exp_id": "eid",
+            "parallel_trials": 0, "poll_interval": 30,
+            "airsctl_context": ["p9", "ps9"], "pending_jobs": [],
+        }))
+        rebuilt = Scheduler.from_args_file(args_file)
+        assert rebuilt.platform_context == ("p9", "ps9")
+        assert rebuilt.platform.context == ("p9", "ps9")
+
+    def test_no_context_by_default(self, scheduler):
+        assert scheduler.platform_context is None
+        assert scheduler.platform.context == (None, None)
