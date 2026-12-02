@@ -208,16 +208,21 @@ job:
   run_options:
     duration_hours: 12
     queue_priority_mode: normal
-    usage_desc: evaluation benchmark
+    usage_desc: evaluation benchmark run of the safety evaluation suite for the research team
+    ownership: "replace-with-approval-item-id"   # from `jrun ownership`
 ```
 
-Public queues require all three approval fields in `run_options` and a
-submitted job may sit in `Approving` until approved. Idle queues use the same
+Public queues require all four approval fields in `run_options` and a
+submitted job may sit in `Approving` until approved. `usage_desc` must be at
+least 50 characters, `duration_hours` over 72 needs
+`queue_priority_mode: high`, and `ownership` is the approval item (审批事项)
+ID the job is charged to — run `jrun ownership` (or `--tree` / `--json`) to
+list the account's items; never invent one. Idle queues use the same
 queue and resource fields and may be reclaimed when capacity is needed.
 `priority` is fixed per shared category: public only accepts `high`, idle only
 `low`. Leave `priority` unset for shared queues; jrun writes the required value
 and rejects a conflicting one. `run_options` accepts only `duration_hours`, `queue_priority_mode`
-(`normal`/`high`), `usage_desc`, and `enable_checkpoint`. `jrun queues` lists
+(`normal`/`high`), `usage_desc`, `enable_checkpoint`, and `ownership`. `jrun queues` lists
 each shared pool under both `public` and `idle`.
 
 ## Automatic queue placement
@@ -250,7 +255,8 @@ search:
     run_options:                       # required because public is listed
       duration_hours: 12
       queue_priority_mode: normal
-      usage_desc: evaluation benchmark
+      usage_desc: evaluation benchmark run of the safety evaluation suite for the research team
+      ownership: "replace-with-approval-item-id"
   params:
     - name: data
       values: [replace-with-dataset-a, replace-with-dataset-b]
@@ -325,7 +331,8 @@ search:
     run_options:
       duration_hours: 12
       queue_priority_mode: normal
-      usage_desc: evaluation
+      usage_desc: evaluation benchmark run of the safety evaluation suite for the research team
+      ownership: "replace-with-approval-item-id"  # must be usable by the service
   params:
     - name: data
       values: [arc, gsm8k]
@@ -401,8 +408,9 @@ unambiguous local smoke test.
 | `extra_label_info` | role | Extra platform labels for the role. |
 | `run_options.duration_hours` | `job` / `job_template` | Estimated runtime for public queue submission. |
 | `run_options.queue_priority_mode` | `job` / `job_template` | Public queue mode: `normal` or `high`. |
-| `run_options.usage_desc` | `job` / `job_template` | Public queue usage description. |
+| `run_options.usage_desc` | `job` / `job_template` | Public queue usage description (at least 50 non-whitespace characters). |
 | `run_options.enable_checkpoint` | `job` / `job_template` | Enable public queue checkpointing. |
+| `run_options.ownership` | `job` / `job_template` | Approval item ID (`jrun ownership`) the public job is charged to; over 72 hours needs `queue_priority_mode: high`. |
 | `platform_overrides` | experiment / job / resource / role | Raw passthrough for newer platform fields; the only way to pass unmodelled job fields. |
 | `name` / `params` / `sampling` / `max_trials` | `search` | Search name, `{name, values}` grid, `grid`, and the combination cap (default 9999). |
 | `parallel_trials` / `poll_interval` | `search` | Concurrency limit and scheduler poll interval in seconds (default 30). |

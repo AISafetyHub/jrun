@@ -11,9 +11,10 @@ from dataclasses import dataclass, field
 
 from jrun.api import PlatformAPI, queue_location_info
 from jrun.errors import ApiError, ConfigError, PlatformError
-from jrun.models import (DEFAULT_IMAGE_REGION, SHARED_CATEGORIES, ExperimentSpec,
-                         Job, JobTarget, RemoteSpec, TERMINAL_STATUSES, job_target,
-                         queue_category_alias, validate_job)
+from jrun.models import (DEFAULT_IMAGE_REGION, PUBLIC, SHARED_CATEGORIES,
+                         ExperimentSpec, Job, JobTarget, RemoteSpec,
+                         TERMINAL_STATUSES, job_target, queue_category_alias,
+                         validate_job)
 from jrun.placement import Placement, is_auto_job, place_auto_jobs
 from jrun.platform import PlatformClient
 from jrun.project import Project
@@ -34,6 +35,8 @@ class ResolvedExperiment:
     experiment_data: dict | None = None
     # Auto-placement result (queue_name: auto jobs); None when there were none.
     placement: Placement | None = None
+    # job name -> approvalInfo.ownership for public-queue jobs.
+    ownerships: dict = field(default_factory=dict)
 
     @property
     def deferred(self) -> set[str]:
@@ -128,8 +131,8 @@ def ensure_experiment(spec: ExperimentSpec, platform: PlatformClient,
     """
     existing = platform.find_experiment(spec.name)
     if existing:
-        echo(f"Experiment '{spec.name}' exists (id={existing['experiment_id']})")
-        return existing["experiment_id"]
+        echo(f"Experiment '{spec.name}' exists (id={existing['experimentId']})")
+        return existing["experimentId"]
 
     if not target.image or not target.queue_name:
         raise ConfigError(
@@ -214,6 +217,51 @@ def split_remote(jobs: list[Job], spec: ExperimentSpec | None,
     return local, routed
 
 
+def resolve_ownership(api: PlatformAPI, jobs: list[Job],
+                      spec: ExperimentSpec | None) -> dict:
+    """Resolve ``run_options.ownership`` to ``approvalInfo.ownership`` per job.
+
+    Only jobs whose effective queue category is public need an approval item.
+    The account's ownership tree is read once per submit; a missing or
+    unknown ID raises ConfigError listing the selectable items.
+    """
+    needed = [job for job in jobs
+              if PUBLIC in job_target(job, spec).categories]
+    if not needed:
+        return {}
+    try:
+        items = api.ownership_items()
+    except ApiError as e:
+        raise ConfigError(
+            f"cannot read approval items (approval/project-ownership/tree): {e}") from e
+    by_id = {item["item_id"]: item for item in items}
+    listed = "\n".join(f"  {item['item_id']}  {item['path']}" for item in items) \
+        or "  (none)"
+    missing = [job for job in needed if not job.run_options.ownership]
+    if missing:
+        names = ", ".join(f"'{job.name}'" for job in missing)
+        raise ConfigError(
+            f"public-queue job {names} needs run_options.ownership (审批事项). "
+            f"Available items:\n{listed}")
+    ownerships = {}
+    for job in needed:
+        item_id = str(job.run_options.ownership).strip()
+        item = by_id.get(item_id)
+        if item is None:
+            raise ConfigError(
+                f"job '{job.name}': unknown run_options.ownership '{item_id}'. "
+                f"Available items:\n{listed}")
+        ownerships[job.name] = {
+            "itemId": item["item_id"],
+            "department": item["department"],
+            "special": item["special"],
+            "module": item["module"],
+            "item": item["item"],
+            "path": item["path"],
+        }
+    return ownerships
+
+
 def resolve_experiment(platform: PlatformClient, api: PlatformAPI | None,
                        spec: ExperimentSpec | None, jobs: list[Job], *,
                        dry_run: bool, assume_yes: bool = False,
@@ -224,14 +272,15 @@ def resolve_experiment(platform: PlatformClient, api: PlatformAPI | None,
     placed first (rewritten into concrete jobs) unless ``placed`` (the
     ``place_jobs`` result) is given, so the experiment can be created from a
     real queue. Then queue locations are resolved for every distinct
-    effective job queue and the experiment detail is read once.
+    effective job queue, the approval items of public-queue jobs are resolved,
+    and the experiment detail is read once.
 
-    Off-platform (airsctl driven through ``JRUN_AIRSCTL_GATEWAY``), the
-    first job's resolved project becomes the airsctl project context, since
+    The first job's resolved project becomes the platform context, since
     experiment lookups are project-scoped.
 
-    In dry-run mode nothing is created; auto jobs are still placed when an
-    API client is given (read-only queries), and an API failure only warns.
+    In dry-run mode nothing is created or read; auto jobs are still placed
+    when an API client is given (read-only queries), and an API failure only
+    warns.
     """
     if placed is None:
         placed = place_jobs(api, jobs, spec, dry_run=dry_run, echo=echo)
@@ -248,14 +297,14 @@ def resolve_experiment(platform: PlatformClient, api: PlatformAPI | None,
         raise ConfigError("submitting requires platform API credentials (run 'jrun login').")
 
     queue_locations = resolve_queue_locations(api, jobs, spec, known_queues)
-    if platform.off_platform:
-        first = queue_locations.get(job_target(jobs[0], spec).location_key) or {}
-        platform.set_context(first.get("proj_id"), first.get("projset_id"))
+    first = queue_locations.get(job_target(jobs[0], spec).location_key) or {}
+    platform.set_context(first.get("proj_id"), first.get("projset_id"))
+    ownerships = resolve_ownership(api, jobs, spec)
     exp_id = ensure_experiment(spec, platform, api, job_target(jobs[0], spec),
                                assume_yes=assume_yes, confirm=confirm, echo=echo)
     experiment_data = platform.get_experiment(exp_id, check=True)
     return ResolvedExperiment(spec, exp_id, queue_locations, experiment_data,
-                              placement=placement)
+                              placement=placement, ownerships=ownerships)
 
 
 # --- local runs ---------------------------------------------------------------
@@ -335,7 +384,8 @@ def _install(platform: PlatformClient, resolved: ResolvedExperiment, jobs: list[
         rc.project_name = target.project_name
     platform.modify_configs(jobs, resolved.id, spec=resolved.spec,
                             queue_locations=resolved.queue_locations,
-                            experiment_data=resolved.experiment_data)
+                            experiment_data=resolved.experiment_data,
+                            ownerships=resolved.ownerships)
 
 
 def _drop_replaced(project: Project, replacements: dict[str, str],
@@ -418,8 +468,7 @@ def submit_jobs(project: Project, platform: PlatformClient,
     poll = sched_params.get("poll_interval", 30)
     scheduler = Scheduler(project.jrun_dir, search_name, resolved.name,
                           resolved.id, parallel or 0, poll,
-                          airsctl_context=(platform.context if platform.off_platform
-                                           else None))
+                          platform_context=platform.context)
     pid = scheduler.start(pending_dicts)
     echo(f"Submitted {len(entries)} jobs, {len(pending)} queued")
     echo(f"Scheduler daemon started (pid={pid}, poll={poll}s)")

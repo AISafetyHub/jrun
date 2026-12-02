@@ -35,6 +35,9 @@ class FakeRunner:
         return [c for c in self.calls if tuple(c["args"][:len(prefix)]) == prefix]
 
 
+APPROVAL_ITEMS = {"items": [{"item_id": "366", "path": "部门/专项/模块/事项"}]}
+
+
 def queues(*names, models=("NVIDIA_H100",)):
     return {"queues": [{"queue_name": n, "resources": [{"model": m} for m in models]}
                        for n in names]}

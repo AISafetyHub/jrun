@@ -9,7 +9,7 @@ from jrun.models import ExperimentSpec, Job, ResourceConfig, RunOptions, job_tar
 from jrun.placement import WAIT, Assignment, Placement
 from jrun.project import Project
 from jrun.submission import (ResolvedExperiment, classify_jobs, ensure_experiment,
-                             find_queue, resolve_experiment,
+                             find_queue, resolve_experiment, resolve_ownership,
                              resolve_queue_locations, run_local, submit_jobs,
                              submit_single, validate_jobs)
 
@@ -22,7 +22,9 @@ QUEUE = {
     "quotaDetailList": [{"resourceDetail": {"acceleratorModel": "H100"}}],
     "quotaInfoList": [],
 }
-PUBLIC_OPTIONS = RunOptions(duration_hours=1, usage_desc="t", queue_priority_mode="normal")
+PUBLIC_DESC = "public queue evaluation benchmark run for the safety research team"
+PUBLIC_OPTIONS = RunOptions(duration_hours=1, usage_desc=PUBLIC_DESC,
+                            queue_priority_mode="normal", ownership="366")
 SCHED = {"parallel_trials": None, "poll_interval": 30}
 
 
@@ -32,16 +34,15 @@ def project(tmp_path, monkeypatch):
     return Project.init()
 
 
-def _platform(job_ids=None, off_platform=False):
+def _platform(job_ids=None):
     platform = MagicMock()
-    platform.off_platform = off_platform
     platform.context = ("p-1", "ps-1")
     platform.run_config.side_effect = list(job_ids or ["new-id"])
     return platform
 
 
 def _resolved(spec=None):
-    return ResolvedExperiment(spec, "eid", {}, {"experiment_id": "eid"})
+    return ResolvedExperiment(spec, "eid", {}, {"experimentId": "eid"})
 
 
 # --- queues & experiments -----------------------------------------------------
@@ -120,7 +121,7 @@ class TestResolveQueueLocations:
 class TestEnsureExperiment:
     def test_existing_experiment_skips_create(self):
         platform = MagicMock()
-        platform.find_experiment.return_value = {"experiment_id": "eid-1"}
+        platform.find_experiment.return_value = {"experimentId": "eid-1"}
         api = MagicMock()
         exp_id = ensure_experiment(SPEC, platform, api, job_target(Job(name="j"), SPEC),
                                    confirm=None)
@@ -190,6 +191,78 @@ class TestValidateRunOptions:
         validate_jobs([Job(name="j", run_options=PUBLIC_OPTIONS)], spec)
 
 
+class TestResolveOwnership:
+    ITEMS = [
+        {"item_id": "366", "path": "部门/专项/模块/事项", "department": "部门",
+         "special": "专项", "module": "模块", "item": "事项"},
+        {"item_id": "400", "path": "部门/专项/模块/另一事项", "department": "部门",
+         "special": "专项", "module": "模块", "item": "另一事项"},
+    ]
+
+    def _public_job(self, name="j", ownership="366"):
+        return Job(name=name, run_options=RunOptions(
+            duration_hours=2, usage_desc="d" * 50, queue_priority_mode="normal",
+            ownership=ownership),
+            resource_config=ResourceConfig(queue_name="Public-Pool",
+                                           queue_category="public"))
+
+    def _api(self, items=None):
+        api = MagicMock()
+        api.ownership_items.return_value = self.ITEMS if items is None else items
+        return api
+
+    def test_resolves_the_item_names(self):
+        ownerships = resolve_ownership(self._api(), [self._public_job()], None)
+        assert ownerships == {"j": {
+            "itemId": "366", "department": "部门", "special": "专项",
+            "module": "模块", "item": "事项", "path": "部门/专项/模块/事项"}}
+
+    def test_tree_read_once_for_many_jobs(self):
+        api = self._api()
+        ownerships = resolve_ownership(
+            api, [self._public_job("a"), self._public_job("b", "400")], None)
+        assert set(ownerships) == {"a", "b"}
+        assert api.ownership_items.call_count == 1
+
+    def test_non_public_jobs_skip_the_tree(self):
+        api = self._api()
+        assert resolve_ownership(api, [Job(name="j")], None) == {}
+        api.ownership_items.assert_not_called()
+
+    def test_missing_ownership_lists_items(self):
+        with pytest.raises(ConfigError) as e:
+            resolve_ownership(self._api(), [self._public_job(ownership=None)], None)
+        message = str(e.value)
+        assert "needs run_options.ownership" in message
+        assert "366  部门/专项/模块/事项" in message
+
+    def test_unknown_ownership_lists_items(self):
+        with pytest.raises(ConfigError) as e:
+            resolve_ownership(self._api(), [self._public_job(ownership="999")], None)
+        message = str(e.value)
+        assert "unknown run_options.ownership '999'" in message
+        assert "400  部门/专项/模块/另一事项" in message
+
+    def test_tree_read_failure_is_a_config_error(self):
+        api = MagicMock()
+        api.ownership_items.side_effect = ApiError(
+            "/api/v1/approval/project-ownership/tree", 412, "projset required")
+        with pytest.raises(ConfigError, match="cannot read approval items"):
+            resolve_ownership(api, [self._public_job()], None)
+
+    def test_resolved_before_experiment_creation(self):
+        platform = MagicMock()
+        api = MagicMock()
+        api.find_queue.return_value = QUEUE
+        api.find_experiment_by_name.return_value = None
+        api.ownership_items.return_value = []
+        with pytest.raises(ConfigError, match="unknown run_options.ownership"):
+            resolve_experiment(platform, api, SPEC, [self._public_job()],
+                               dry_run=False, confirm=None, echo=lambda m: None)
+        api.create_experiment.assert_not_called()
+        platform.modify_configs.assert_not_called()
+
+
 class TestResolveExperiment:
     def test_dry_run_never_touches_platform(self):
         platform, api = MagicMock(), MagicMock()
@@ -214,13 +287,12 @@ class TestResolveExperiment:
             resolve_experiment(MagicMock(), None, SPEC, [Job(name="j")],
                                dry_run=False, confirm=None)
 
-    def test_off_platform_sets_airsctl_context_before_lookup(self):
+    def test_sets_platform_context_before_lookup(self):
         platform = MagicMock()
-        platform.off_platform = True
         order = []
         platform.set_context.side_effect = lambda *a: order.append(("context", a))
         platform.find_experiment.side_effect = lambda name: order.append(("find", name)) or {
-            "experiment_id": "eid"}
+            "experimentId": "eid"}
         api = MagicMock()
         api.find_queue.return_value = QUEUE
 
@@ -230,19 +302,18 @@ class TestResolveExperiment:
         # experiment lookups are project-scoped: context from the queue first
         assert order == [("context", ("p1", "ps1")), ("find", "spec-exp")]
 
-    def test_on_pod_context_untouched(self):
+    def test_context_set_from_the_first_job_queue(self):
         platform = MagicMock()
-        platform.off_platform = False
-        platform.find_experiment.return_value = {"experiment_id": "eid"}
+        platform.find_experiment.return_value = {"experimentId": "eid"}
         api = MagicMock()
         api.find_queue.return_value = QUEUE
         resolve_experiment(platform, api, SPEC, [Job(name="j")], dry_run=False,
                            confirm=None, echo=lambda m: None)
-        platform.set_context.assert_not_called()
+        platform.set_context.assert_called_once_with("p1", "ps1")
 
     def test_precomputed_placement_is_not_redone(self):
         platform = MagicMock()
-        platform.find_experiment.return_value = {"experiment_id": "eid"}
+        platform.find_experiment.return_value = {"experimentId": "eid"}
         api = MagicMock()
         api.find_queue.return_value = QUEUE
         placement = Placement()
@@ -255,8 +326,8 @@ class TestResolveExperiment:
 
     def test_reads_experiment_once_and_resolves_queues(self):
         platform = MagicMock()
-        platform.find_experiment.return_value = {"experiment_id": "eid"}
-        detail = {"experiment_id": "eid", "advance_config_infos": [{}, {}, {}]}
+        platform.find_experiment.return_value = {"experimentId": "eid"}
+        detail = {"experimentId": "eid", "advanceConfigInfos": [{}, {}, {}]}
         platform.get_experiment.return_value = detail
         api = MagicMock()
         api.find_queue.return_value = QUEUE
@@ -467,8 +538,8 @@ class TestSubmitJobs:
                 job.resource_config.project_name) == ("ps", "p")
         assert platform.run_config.call_args.kwargs["queue_category"] == "QUEUE_CATEGORY_IDLE"
 
-    def test_off_platform_scheduler_gets_airsctl_context(self, project):
-        platform = _platform(["id-a"], off_platform=True)
+    def test_scheduler_gets_the_platform_context(self, project):
+        platform = _platform(["id-a"])
         jobs = [Job(name="a"), Job(name="b")]
         with patch("jrun.submission.Scheduler") as scheduler_cls:
             scheduler_cls.return_value.start.return_value = 1
@@ -476,7 +547,7 @@ class TestSubmitJobs:
                          sched={"parallel_trials": 1, "poll_interval": 5})
 
         # The daemon builds its own PlatformClient: it must get the context.
-        assert scheduler_cls.call_args.kwargs["airsctl_context"] == ("p-1", "ps-1")
+        assert scheduler_cls.call_args.kwargs["platform_context"] == ("p-1", "ps-1")
 
     def test_parallel_trials_queues_rest_and_starts_scheduler(self, project):
         platform = _platform(["id-a"])
@@ -491,7 +562,7 @@ class TestSubmitJobs:
         assert platform.run_config.call_count == 1
         assert (result.pending, result.scheduler_pid) == (2, 4242)
         scheduler_cls.assert_called_once_with(project.jrun_dir, "search", None, "eid", 1, 5,
-                                              airsctl_context=None)
+                                              platform_context=("p-1", "ps-1"))
         pending = scheduler_cls.return_value.start.call_args.args[0]
         assert [p["name"] for p in pending] == ["b", "c"]
         tracker = project.load_tracker()
@@ -510,7 +581,7 @@ def _auto_job(name):
 def _resolved_with(deferred_names):
     placement = Placement([Assignment(Job(name=n), MagicMock(), "A100", 4, 4, WAIT)
                            for n in deferred_names])
-    return ResolvedExperiment(None, "eid", {}, {"experiment_id": "eid"}, placement=placement)
+    return ResolvedExperiment(None, "eid", {}, {"experimentId": "eid"}, placement=placement)
 
 
 class TestAutoPlacementFlow:
@@ -526,9 +597,12 @@ class TestAutoPlacementFlow:
 
         platform = MagicMock()
         platform.find_experiment.side_effect = lambda name: calls.append("find") or {
-            "experiment_id": "eid"}
+            "experimentId": "eid"}
         api = MagicMock()
         api.find_queue.return_value = QUEUE
+        api.ownership_items.return_value = [
+            {"item_id": "366", "path": "d/s/m/i", "department": "d",
+             "special": "s", "module": "m", "item": "i"}]
         with patch("jrun.submission.place_auto_jobs", side_effect=fake_place):
             resolve_experiment(platform, api, SPEC, [job], dry_run=False, confirm=None,
                                echo=lambda m: None)
@@ -576,7 +650,7 @@ class TestAutoPlacementFlow:
         assert result.pending == 1
         # parallel_trials unset -> scheduler gets 0 (no concurrency limit)
         scheduler_cls.assert_called_once_with(project.jrun_dir, "s", None, "eid", 0, 30,
-                                              airsctl_context=None)
+                                              platform_context=("p-1", "ps-1"))
         assert [p["name"] for p in scheduler_cls.return_value.start.call_args.args[0]] == ["b"]
         assert any("wait for a public/idle submit slot" in m for m in messages)
 

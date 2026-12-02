@@ -107,7 +107,7 @@ class TestStartupChecks:
         runner = FakeRunner({("whoami",): {"alias": "staff", "projsets": [{"name": "baai-safety"}]}})
         assert startup_checks(settings, runner, which=lambda b: "/bin/" + b)["alias"] == "staff"
 
-    @pytest.mark.parametrize("missing", ["jrun", "airsctl"])
+    @pytest.mark.parametrize("missing", ["jrun"])
     def test_missing_binaries(self, settings, missing):
         with pytest.raises(SystemExit, match=missing):
             startup_checks(settings, FakeRunner(),

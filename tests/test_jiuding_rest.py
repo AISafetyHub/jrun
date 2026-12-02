@@ -76,7 +76,7 @@ class TestAuthResolution:
 
         assert "Credential=file-ak" in opener.requests[0].headers["Authorization"]
 
-    def test_airsctl_token_file_fallback(self, tmp_path):
+    def test_legacy_token_file_fallback(self, tmp_path):
         token_file = tmp_path / ".token"
         token_file.write_text("cached-token\n")
         opener = FakeOpener({"data": {"alias": "yzh"}})
@@ -261,11 +261,15 @@ class TestEndpoints:
         ("projsets_select_joined", "/api/v1/projsets/select-joined"),
         ("queue_select", "/api/v1/queue/select"),
         ("job_select", "/api/v1/job/select"),
+        ("job_cancel", "/api/v1/job/cancel"),
+        ("job_archive", "/api/v1/job/archive"),
         ("shared_queue_list", "/api/v1/shared-queue/list"),
         ("shared_queue_job_count", "/api/v1/shared-queue/job-count"),
         ("shared_queue_config", "/api/v1/shared-queue/config"),
         ("experiment_create", "/api/v1/experiment"),
+        ("experiment_select", "/api/v1/experiment/select"),
         ("experiment_delete", "/api/v1/experiment/delete"),
+        ("approval_ownership_tree", "/api/v1/approval/project-ownership/tree"),
         ("job_snapshots_select", "/api/v1/job-snapshots/select"),
     ])
     def test_posts_body_with_context_headers(self, method, path):
@@ -287,6 +291,18 @@ class TestEndpoints:
             assert request.headers["Airs-projset-id"] == "ps"
             assert request.headers["Airs-cluster-id"] == "c"
             assert request.headers["Airs-zone-id"] == "z"
+
+    def test_experiment_update_puts_the_document(self):
+        opener = FakeOpener({"token": "t"}, {"ok": True})
+        client = JiudingRest(opener=opener, ak="ak", sk="sk")
+        result = client.experiment_update("e1", {"x": 1}, proj_id="p", projset_id="ps")
+        assert result == {"ok": True}
+        request = opener.requests[1]
+        assert request.get_method() == "PUT"
+        assert request.full_url.endswith("/api/v1/experiment/e1")
+        assert json.loads(request.data.decode()) == {"x": 1}
+        assert request.headers["Airs-token"] == "t"
+        assert request.headers["Airs-projset-id"] == "ps"
 
     def test_unset_context_headers_are_omitted(self):
         opener = FakeOpener({"token": "t"}, {})

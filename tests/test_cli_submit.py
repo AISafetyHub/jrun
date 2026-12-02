@@ -19,9 +19,9 @@ def platform():
     with patch("jrun.commands.submit.PlatformClient") as platform_cls, \
             patch("jrun.commands.submit.PlatformAPI") as api_cls:
         client = MagicMock()
-        client.find_experiment.return_value = {"experiment_id": "eid-123"}
-        client.get_experiment.return_value = {"experiment_id": "eid-123",
-                                              "advance_config_infos": [{}]}
+        client.find_experiment.return_value = {"experimentId": "eid-123"}
+        client.get_experiment.return_value = {"experimentId": "eid-123",
+                                              "advanceConfigInfos": [{}]}
         client.run_config.return_value = "uuid-1234-5678"
         client.get_job_status.return_value = "Submitted"
         client.get_job_info.return_value = None
@@ -224,8 +224,8 @@ class TestSubmitSingle:
     def test_config_count_warning_aborts(self, runner, project_dir, tmp_path, monkeypatch,
                                          platform):
         monkeypatch.chdir(project_dir)
-        platform.get_experiment.return_value = {"experiment_id": "eid-123",
-                                                "advance_config_infos": [{}] * 150}
+        platform.get_experiment.return_value = {"experimentId": "eid-123",
+                                                "advanceConfigInfos": [{}] * 150}
         result = runner.invoke(cli, ["submit", _write(tmp_path, JOB_CONFIG)], input="n\n")
         assert "Warning" in result.output and "150" in result.output
         assert "Aborted" in result.output
@@ -234,8 +234,8 @@ class TestSubmitSingle:
     def test_config_count_warning_continues(self, runner, project_dir, tmp_path, monkeypatch,
                                             platform):
         monkeypatch.chdir(project_dir)
-        platform.get_experiment.return_value = {"experiment_id": "eid-123",
-                                                "advance_config_infos": [{}] * 100}
+        platform.get_experiment.return_value = {"experimentId": "eid-123",
+                                                "advanceConfigInfos": [{}] * 100}
         result = runner.invoke(cli, ["submit", _write(tmp_path, JOB_CONFIG)], input="y\n")
         assert "Warning" in result.output
         platform.modify_configs.assert_called_once()
@@ -246,8 +246,8 @@ class TestSubmitWithSpec:
                                             platform):
         monkeypatch.chdir(project_dir)
         platform.find_experiment.return_value = None
-        platform.get_experiment.return_value = {"experiment_id": "created-eid",
-                                                "advance_config_infos": [{}]}
+        platform.get_experiment.return_value = {"experimentId": "created-eid",
+                                                "advanceConfigInfos": [{}]}
         platform.api.create_experiment.return_value = "created-eid"
 
         result = runner.invoke(cli, ["submit", _write(tmp_path, SPEC_CONFIG), "-y"])
@@ -332,7 +332,7 @@ search:
       queue_category: [public, idle]
       accelerator_model: [NVIDIA_A100-SXM4-40GB, NVIDIA_V100-PCIE-32GB]
       accelerator_count: [8, 8]
-    run_options: {duration_hours: 1, usage_desc: t, queue_priority_mode: normal}
+    run_options: {duration_hours: 1, usage_desc: public queue evaluation benchmark run for the safety research team, queue_priority_mode: normal, ownership: "366"}
   params:
     - name: x
       values: [a, b, c]
@@ -440,8 +440,9 @@ search:
       queue_category: "{{cat}}"
     run_options:
       duration_hours: 1
-      usage_desc: test
+      usage_desc: public queue evaluation benchmark run for the safety research team
       queue_priority_mode: high
+      ownership: "366"
   params:
     - name: cat
       values: [public, idle]
@@ -533,7 +534,8 @@ class TestRemoteSubmit:
                   f"  project_set_name: ps\n  queue_category: public\n"
                   f"remote:\n  url: {URL}\n"
                   "job:\n  name: solo\n  command: c\n  run_options:\n    duration_hours: 1\n"
-                  "    usage_desc: t\n    queue_priority_mode: high\n")
+                  "    usage_desc: public queue evaluation benchmark run for the safety research team\n"
+                  "    queue_priority_mode: high\n    ownership: \"366\"\n")
         result = runner.invoke(cli, ["submit", _write(tmp_path, config), "-o"], input="y\n")
         assert result.exit_code == 0, result.output
         assert fake_remote.submits[0]["only"] == ["solo"]

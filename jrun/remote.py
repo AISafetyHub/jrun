@@ -26,7 +26,7 @@ JOBS_STATUS_PATH = "/v1/jobs/status"
 JOBS_STOP_PATH = "/v1/jobs/stop"
 JOBS_REMOVE_PATH = "/v1/jobs/remove"
 
-# Submitting runs a whole `jrun submit` on the service (airsctl calls).
+# Submitting runs a whole `jrun submit` on the service (platform calls).
 SUBMIT_TIMEOUT = 900
 DEFAULT_TIMEOUT = 300
 

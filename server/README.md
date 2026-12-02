@@ -11,7 +11,6 @@ Full documentation (protocol, access checks, security): [`../docs/remote-service
 ## Deploy
 
 ```bash
-cp /client-tools/airsctl ./airsctl     # from a jiuding pod (gitignored)
 cp .env.example .env                   # AIRS_AK / AIRS_SK / JRUN_SERVE_PROJECT_SETS
 docker compose up -d --build           # JRUN_REF=<branch> to pin the jrun version
 ```

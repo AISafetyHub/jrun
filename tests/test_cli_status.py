@@ -25,7 +25,9 @@ class TestStatus:
         result = runner.invoke(cli, ["status"])
         assert result.exit_code != 0
 
-    def test_status_with_jobs(self, runner, project_dir, monkeypatch):
+    @patch("jrun.commands.status.PlatformClient")
+    def test_status_with_jobs(self, mock_platform_cls, runner, project_dir, monkeypatch):
+        mock_platform_cls.return_value.get_job_info.return_value = {"status": "Running"}
         monkeypatch.chdir(project_dir)
         tracker = {
             "searches": {},

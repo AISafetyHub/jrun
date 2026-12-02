@@ -6,7 +6,7 @@ from jrun.models import (mount_entries, mount_entries_rest, normalize_mounts,
                          RoleConfig, RunOptions, job_target,
                          normalize_image_region, normalize_queue_categories,
                          normalize_queue_category, queue_category_alias,
-                         queue_category_value, total_replicas, validate_job)
+                         total_replicas, validate_job)
 
 
 class TestStatuses:
@@ -38,11 +38,6 @@ class TestQueueCategory:
         with pytest.raises(ValueError, match="unknown queue_category"):
             normalize_queue_category("shared")
 
-    def test_platform_values(self):
-        assert queue_category_value("dedicated") == 0
-        assert queue_category_value("public") == 1
-        assert queue_category_value("idle") == 2
-
     def test_alias(self):
         assert queue_category_alias(None) == "dedicated"
         assert queue_category_alias("QUEUE_CATEGORY_PUBLIC") == "public"
@@ -59,17 +54,56 @@ class TestImageRegion:
 
 
 class TestRunOptions:
+    DESC = "run a public-queue evaluation benchmark for the safety team"
+
     def test_normalizes_and_validates_public(self):
         options = RunOptions.from_dict({
             "duration_hours": 12, "enable_checkpoint": True,
-            "queue_priority_mode": "NORMAL", "usage_desc": "benchmark",
+            "queue_priority_mode": "NORMAL", "usage_desc": self.DESC,
+            "ownership": 366,
         })
         assert options.to_dict()["queue_priority_mode"] == "normal"
+        assert options.to_dict()["ownership"] == "366"
         options.validate_for_category("public")
 
     def test_public_requires_fields(self):
-        with pytest.raises(ValueError, match="duration_hours, usage_desc, queue_priority_mode"):
+        with pytest.raises(ValueError,
+                           match="duration_hours, usage_desc, queue_priority_mode, ownership"):
             RunOptions().validate_for_category("public")
+
+    def test_public_requires_ownership(self):
+        options = RunOptions(duration_hours=1, usage_desc=self.DESC,
+                             queue_priority_mode="normal")
+        with pytest.raises(ValueError, match="ownership"):
+            options.validate_for_category("public")
+
+    def test_usage_desc_counts_non_whitespace_characters(self):
+        options = RunOptions(duration_hours=1, usage_desc="用" * 49,
+                             queue_priority_mode="normal", ownership="366")
+        with pytest.raises(ValueError, match="at least 50 non-whitespace characters"):
+            options.validate_for_category("public")
+        options.usage_desc = "用" * 50
+        options.validate_for_category("public")
+
+    def test_usage_desc_spaces_do_not_count(self):
+        # Regression: the platform counts non-whitespace characters, so a
+        # 52-character description with 10 spaces (44 counted) is rejected.
+        options = RunOptions(
+            duration_hours=1, ownership="366", queue_priority_mode="normal",
+            usage_desc="smoke test of the shared public pool submission path")
+        with pytest.raises(ValueError, match="got 44"):
+            options.validate_for_category("public")
+
+    def test_long_duration_requires_high_priority(self):
+        options = RunOptions(duration_hours=73, usage_desc=self.DESC,
+                             queue_priority_mode="normal", ownership="366")
+        with pytest.raises(ValueError, match="requires queue_priority_mode: high"):
+            options.validate_for_category("public")
+        options.queue_priority_mode = "high"
+        options.validate_for_category("public")
+        options.duration_hours = 72
+        options.queue_priority_mode = "normal"
+        options.validate_for_category("public")
 
     def test_dedicated_and_idle_need_nothing(self):
         RunOptions().validate_for_category(None)
@@ -364,7 +398,9 @@ class TestAutoQueue:
 class TestCategoryPriority:
     """Public accepts only priority high, idle only low (platform-enforced)."""
 
-    OPTIONS = RunOptions(duration_hours=1, usage_desc="u", queue_priority_mode="normal")
+    OPTIONS = RunOptions(duration_hours=1, ownership="366",
+                         usage_desc="public queue evaluation benchmark run for the safety research team",
+                         queue_priority_mode="normal")
 
     def _job(self, **rc):
         return Job(name="j", run_options=self.OPTIONS,
@@ -375,8 +411,7 @@ class TestCategoryPriority:
             validate_job(self._job(queue_category="idle", priority="high"), None)
         with pytest.raises(ValueError, match="public queues only accept priority high"):
             validate_job(self._job(queue_category="public", priority="low"), None)
-        auto = Job(name="j", run_options=RunOptions(duration_hours=1, usage_desc="u",
-                                                    queue_priority_mode="normal"),
+        auto = Job(name="j", run_options=self.OPTIONS,
                    resource_config=ResourceConfig(
                        queue_name="auto", queue_category=["public", "idle"],
                        accelerator_model="A", accelerator_count=1, priority="high"))

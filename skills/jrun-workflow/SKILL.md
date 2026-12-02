@@ -1,6 +1,6 @@
 ---
 name: jrun-workflow
-description: Use this skill when a user asks to create, edit, explain, validate, preview, submit, monitor, stop, remove, or troubleshoot jrun jobs and YAML configurations for airsctl, including single jobs, grid searches, multi-node jobs, local runs, automatic queue placement by free cards (queue_name: auto), experiments, queues, and tracked job lifecycle operations. Also trigger for Chinese requests such as 创建、提交、查询、停止或删除 jrun 任务, 自动选队列/哪里有空卡.
+description: Use this skill when a user asks to create, edit, explain, validate, preview, submit, monitor, stop, remove, or troubleshoot jrun jobs and YAML configurations for the jiuding platform, including single jobs, grid searches, multi-node jobs, local runs, automatic queue placement by free cards (queue_name: auto), experiments, queues, and tracked job lifecycle operations. Also trigger for Chinese requests such as 创建、提交、查询、停止或删除 jrun 任务, 自动选队列/哪里有空卡.
 ---
 
 # jrun Workflow
@@ -99,12 +99,11 @@ project and an auto-detected joined project set.
 
 Use `jrun login` only when credentials are needed and unavailable. Credentials
 may also come from `AIRS_AK`/`AIRS_SK`, `~/.jrun/auth.json`, a platform-pod
-access-key mount, or the airsctl token cache. Never inspect or echo the secret
-values themselves.
+access-key mount, or the token cache jiuding pods leave in `/tmp/.airs/.token`.
+Never inspect or echo the secret values themselves.
 
-Run jrun/airsctl subprocesses with `http_proxy` and `https_proxy` unset in
-the documented jiuding environment; scope the change to the command or current
-shell and do not alter the user's shell profile.
+jrun talks to the platform over HTTPS and bypasses `http_proxy`/`https_proxy`
+for those requests, so no proxy change is needed.
 
 ### 3. Build or update the configuration
 
@@ -138,7 +137,7 @@ project, region, zone, and queue IDs via the platform API (this needs credential
 overrides the experiment defaults. Set `queue_category: public` or `idle` for
 shared queues (their `priority` is fixed: public only `high`, idle only
 `low`; leave `priority` unset and jrun writes the required value), and use `run_options` for public queue duration, priority mode,
-usage description, and checkpointing. `region_name` and `zone_name` can be set
+usage description (at least 50 non-whitespace characters), checkpointing, and the approval item ID. `region_name` and `zone_name` can be set
 per job. Set `queue_name: local` only for local debugging. A local grid run executes
 only its first expanded job, so prefer a single `job:` when validating one
 command locally. For multi-node jobs list the node roles in
@@ -148,8 +147,13 @@ may override them. `resource_config.worker` is removed and rejected.
 
 Unknown keys in `job:` or `search.job_template:` are rejected as typos; put raw
 platform fields under `platform_overrides:`. `run_options` accepts only
-`duration_hours`, `queue_priority_mode` (`normal`/`high`), `usage_desc`, and
-`enable_checkpoint` (the old `submission:` alias is rejected).
+`duration_hours`, `queue_priority_mode` (`normal`/`high`), `usage_desc`,
+`enable_checkpoint`, and `ownership` (the old `submission:` alias is rejected).
+Public queues require all of `duration_hours`, `queue_priority_mode`,
+`usage_desc` (>= 50 non-whitespace characters) and `ownership`; `duration_hours` over 72 also
+needs `queue_priority_mode: high`. `ownership` is an approval item ID from
+`jrun ownership` (审批事项 / 所属项目) — run it to list the account's items,
+with `--tree` for the hierarchy and `--json` for machine-readable output.
 
 Use `commands` for a newline-separated list or `command` for one command.
 Because newline-separated shell commands are not inherently fail-fast, use one
@@ -405,8 +409,12 @@ operators. Prefer environment entries over credentials embedded in commands.
 - **Experiment creation fails on `creatorId`**: the platform requires the
   numeric user ID in the request; jrun fills it from `userinfo` automatically,
   so this indicates an auth/account problem — re-login.
-- **Proxy/airsctl failure**: retry with `http_proxy` and `https_proxy` unset
-  for that command.
+- **Missing or unknown `run_options.ownership`**: run `jrun ownership` and
+  show the user the `ID  department/special/module/item` list; the error text
+  already includes it. Never invent an ID.
+- **Job will not stop**: `jrun job stop` posts to the platform's `job/cancel`;
+  a job that already ended cannot be stopped (only archived), and
+  `jrun job remove` handles that automatically.
 - **Undefined variable or YAML error**: identify the exact field, fix it, and
   rerun dry-run.
 - **Duplicate job name**: show the existing status and offer skip or explicit
@@ -434,9 +442,10 @@ operators. Prefer environment entries over credentials embedded in commands.
   Fix the config or ask the service operator; do not work around it. If the
   service is unreachable, status shows a warning and remote jobs keep their
   last known status.
-- **Running jrun outside a jiuding pod**: set
-  `JRUN_AIRSCTL_GATEWAY=http://platform-multi.baai.ac.cn` so airsctl goes
-  through the public gateway with the job's project context.
+- **Running jrun outside a jiuding pod**: as long as credentials are
+  available (`jrun login`, `AIRS_AK`/`AIRS_SK`, or `/etc/accesskey`) every
+  platform call works directly; no gateway or project-context variables are
+  needed.
 
 ## Completion checklist
 

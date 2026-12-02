@@ -32,7 +32,7 @@ class Scheduler:
 
     def __init__(self, jrun_dir: Path, search_name: str, exp_name: str | None = None,
                  exp_id: str | None = None, parallel_trials: int = 0,
-                 poll_interval: int = 30, airsctl_context: tuple | None = None):
+                 poll_interval: int = 30, platform_context: tuple | None = None):
         self.jrun_dir = jrun_dir
         self.search_name = search_name
         self.exp_name = exp_name
@@ -40,10 +40,11 @@ class Scheduler:
         self.parallel_trials = parallel_trials
         self.poll_interval = poll_interval
         self.platform = PlatformClient()
-        # (proj_id, projset_id) for off-platform airsctl; ignored on pods.
-        self.airsctl_context = tuple(airsctl_context) if airsctl_context else None
-        if self.airsctl_context:
-            self.platform.set_context(*self.airsctl_context)
+        # (proj_id, projset_id) of the submit that installed the configs;
+        # experiment/job reads are scoped by it.
+        self.platform_context = tuple(platform_context) if platform_context else None
+        if self.platform_context:
+            self.platform.set_context(*self.platform_context)
         self._api: PlatformAPI | None = None
 
     def _shared_slots(self, job: Job, cache: dict) -> int | None:
@@ -116,6 +117,21 @@ class Scheduler:
             self._pid_file.unlink(missing_ok=True)
             return False
 
+    @classmethod
+    def from_args_file(cls, path: Path) -> "Scheduler":
+        """Build a scheduler from the args file the submit command wrote."""
+        args = json.loads(path.read_text())
+        return cls(
+            jrun_dir=Path(args["jrun_dir"]),
+            search_name=args["search_name"],
+            exp_name=args.get("exp_name"),
+            exp_id=args["exp_id"],
+            parallel_trials=args["parallel_trials"],
+            poll_interval=args["poll_interval"],
+            # Older args files (written before the REST migration) say airsctl_context.
+            platform_context=args.get("platform_context") or args.get("airsctl_context"),
+        )
+
     def start(self, pending_jobs: list) -> int:
         import subprocess as sp
 
@@ -129,7 +145,8 @@ class Scheduler:
             "exp_id": self.exp_id,
             "parallel_trials": self.parallel_trials,
             "poll_interval": self.poll_interval,
-            "airsctl_context": list(self.airsctl_context) if self.airsctl_context else None,
+            "platform_context": (list(self.platform_context)
+                                 if self.platform_context else None),
             "pending_jobs": pending_dicts,
         }, indent=2))
 
@@ -325,14 +342,4 @@ if __name__ == "__main__":
         print(f"Args file not found: {args_path}", file=sys.stderr)
         sys.exit(1)
 
-    args = json.loads(args_path.read_text())
-    scheduler = Scheduler(
-        jrun_dir=Path(args["jrun_dir"]),
-        search_name=args["search_name"],
-        exp_name=args.get("exp_name"),
-        exp_id=args["exp_id"],
-        parallel_trials=args["parallel_trials"],
-        poll_interval=args["poll_interval"],
-        airsctl_context=args.get("airsctl_context"),
-    )
-    scheduler.run_loop()
+    Scheduler.from_args_file(args_path).run_loop()

@@ -6,11 +6,13 @@ name resolution, shared-queue submit budgets, queue waiting counts, free-card
 parsing, and the experiment-create body.
 """
 
+import uuid
+
 from jrun.errors import ApiError
 from jrun.jiuding.enums import JobState
 from jrun.jiuding.rest import (  # noqa: F401  (re-exported for callers/tests)
-    EXPERIMENT_DELETE_PATH, EXPERIMENT_PATH, JOB_SELECT_PATH, QUEUE_SELECT_PATH,
-    USERINFO_PATH,
+    EXPERIMENT_DELETE_PATH, EXPERIMENT_PATH, JOB_CREATE_PATH, JOB_SELECT_PATH,
+    QUEUE_SELECT_PATH, USERINFO_PATH,
     JiudingRest, compute_signature, paginate, paging, save_auth,
 )
 from jrun.models import (SHARED_CATEGORIES, mount_entries_rest,
@@ -21,6 +23,7 @@ class PlatformAPI(JiudingRest):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._joined_projsets: list[dict] | None = None
+        self._ownership_tree: dict | None = None
 
     def _current_user(self, path: str) -> tuple[str, str]:
         """(creator_id, display name) of the token's user.
@@ -73,6 +76,201 @@ class PlatformAPI(JiudingRest):
         """First joined projset ID, for endpoints that 403 without projset context."""
         projsets = self.list_joined_projsets()
         return projsets[0].get("id") if projsets else None
+
+    # --- approval ownership (审批事项) ---
+
+    def ownership_tree(self, proj_id: str | None = None,
+                       projset_id: str | None = None) -> dict:
+        """The account's project-ownership tree (cached per instance)."""
+        if self._ownership_tree is None:
+            self._ownership_tree = self.approval_ownership_tree(
+                {"paging": paging()}, proj_id=proj_id,
+                projset_id=projset_id or self._default_projset_id())
+        return self._ownership_tree
+
+    def ownership_items(self, proj_id: str | None = None,
+                        projset_id: str | None = None) -> list[dict]:
+        """Selectable approval items (level ``item``) flattened depth-first."""
+        return flatten_ownership(self.ownership_tree(proj_id, projset_id))
+
+    def resolve_ownership(self, item_id: str, proj_id: str | None = None,
+                          projset_id: str | None = None) -> dict:
+        """The ``approvalInfo.ownership`` object for one approval item ID."""
+        target = str(item_id).strip()
+        items = self.ownership_items(proj_id, projset_id)
+        for item in items:
+            if item["item_id"] == target:
+                return {
+                    "itemId": item["item_id"],
+                    "department": item["department"],
+                    "special": item["special"],
+                    "module": item["module"],
+                    "item": item["item"],
+                    "path": item["path"],
+                }
+        raise ValueError(
+            f"unknown ownership item '{item_id}'; available: {format_ownership_items(items)}")
+
+    # --- experiments ---
+
+    def _experiment_rows(self, body: dict, proj_id: str | None = None,
+                         projset_id: str | None = None) -> list[dict]:
+        data = self.experiment_select(
+            body, proj_id=proj_id,
+            projset_id=projset_id or self._default_projset_id())
+        rows = data.get("experimentSummaryInfos")
+        if rows is None and isinstance(data.get("data"), dict):
+            rows = data["data"].get("experimentSummaryInfos")
+        return [row for row in (rows or []) if isinstance(row, dict)]
+
+    def get_experiment(self, experiment_id: str, proj_id: str | None = None,
+                       projset_id: str | None = None) -> dict | None:
+        """The experiment document (including advanceConfigInfos), or None."""
+        for row in self._experiment_rows(
+                {"paging": paging(page_size=1), "experimentId": experiment_id},
+                proj_id, projset_id):
+            if row.get("experimentId") == experiment_id:
+                return row
+        return None
+
+    def list_experiments(self, name: str | None = None, proj_id: str | None = None,
+                         projset_id: str | None = None, page_size: int = 100,
+                         max_pages: int = 20) -> list[dict]:
+        """Experiment rows; ``name`` is a platform-side fuzzy filter."""
+
+        def fetch(page):
+            body = {"paging": paging(page, page_size)}
+            if name:
+                body["name"] = name
+            return self._experiment_rows(body, proj_id, projset_id)
+
+        return paginate(fetch, page_size=page_size, max_pages=max_pages)
+
+    def find_experiment_by_name(self, name: str, proj_id: str | None = None,
+                                projset_id: str | None = None) -> dict | None:
+        """The experiment with this exact name, or None (names are fuzzy-filtered)."""
+        for row in self.list_experiments(name=name, proj_id=proj_id,
+                                         projset_id=projset_id):
+            if row.get("experimentName") == name:
+                return row
+        return None
+
+    def update_experiment(self, experiment_id: str, document: dict,
+                          proj_id: str | None = None,
+                          projset_id: str | None = None) -> dict:
+        """PUT the full experiment document (advanceConfigInfos is replaced)."""
+        return self.experiment_update(
+            experiment_id,
+            {"experimentId": experiment_id,
+             "createExperimentRequest": experiment_request(document)},
+            proj_id=proj_id,
+            projset_id=projset_id or self._default_projset_id())
+
+    # --- jobs ---
+
+    def job_info(self, job_id: str, proj_id: str | None = None,
+                 projset_id: str | None = None) -> dict | None:
+        """One job row from job/select (only ``jobId`` filters server-side)."""
+        data = self.job_select(
+            {"paging": paging(page_size=1), "jobId": job_id},
+            proj_id=proj_id,
+            projset_id=projset_id or self._default_projset_id())
+        rows = data.get("jobInfos") or []
+        return rows[0] if rows else None
+
+    def _job_action_body(self, job_ids: list[str], proj_id: str | None,
+                         projset_id: str | None) -> dict:
+        """The gRPC-gateway envelope the job action endpoints expect.
+
+        ``airsctl`` sends the token and project context inside the body
+        (``header.context``/``header.token``) rather than in the HTTP
+        headers; jrun sends both, which the gateway accepts.
+        """
+        projset_id = projset_id or self._default_projset_id()
+        return {
+            "header": {
+                "context": {"projId": proj_id or "", "projsetId": projset_id or ""},
+                "token": self.token(),
+                "trace": {"id": str(uuid.uuid4())},
+            },
+            "jobIds": [str(job_id) for job_id in job_ids],
+        }
+
+    def cancel_job(self, job_id: str, proj_id: str | None = None,
+                   projset_id: str | None = None) -> dict:
+        """POST /job/cancel: stop a running (or pending/approving) job."""
+        return self.job_cancel(
+            self._job_action_body([job_id], proj_id, projset_id),
+            proj_id=proj_id, projset_id=projset_id or self._default_projset_id())
+
+    def archive_job(self, job_id: str, proj_id: str | None = None,
+                    projset_id: str | None = None) -> dict:
+        """POST /job/archive: archive an already ended job."""
+        return self.job_archive(
+            self._job_action_body([job_id], proj_id, projset_id),
+            proj_id=proj_id, projset_id=projset_id or self._default_projset_id())
+
+    def start_job(self, document: dict, config: dict,
+                  proj_id: str | None = None, projset_id: str | None = None,
+                  cluster_id: str | None = None, zone_id: str | None = None) -> dict:
+        """POST /job: start one installed config as a job.
+
+        The body is what ``airsctl job run`` sends: the experiment identity,
+        exactly one ``advanceConfigInfos`` entry (carrying ``approvalInfo``
+        for public queues), and ``jobOrigin: JOB_ORIGIN_CLI`` — without that
+        marker the platform treats the call as creating a new experiment and
+        rejects it as a duplicate.
+        """
+        creator_id = document.get("creatorId") or self._current_user(JOB_CREATE_PATH)[0]
+        body = {
+            "header": self._job_action_body([], proj_id, projset_id)["header"],
+            "experimentId": document.get("experimentId"),
+            "name": document.get("experimentName") or document.get("name") or "",
+            "experimentType": document.get("experimentType", 1),
+            "creatorId": creator_id,
+            "experimentOwnerId": creator_id,
+            "projId": document.get("projId", ""),
+            "projsetId": document.get("projsetId", ""),
+            "nameSpace": document.get("nameSpace") or "airs",
+            "nativeCluster": document.get("nativeCluster", ""),
+            "restartPolicy": document.get("restartPolicy", ""),
+            "trainFrame": document.get("trainFrame", ""),
+            "modelStorageInfo": document.get("modelStorageInfo") or {},
+            "storageInfo": document.get("storageInfo") or [],
+            "jobOrigin": "JOB_ORIGIN_CLI",
+            "confId": config.get("confId", ""),
+            "confName": config.get("configName", ""),
+            "advanceConfigInfos": [config],
+        }
+        return self.job_create(
+            body, proj_id=proj_id,
+            projset_id=projset_id or self._default_projset_id(),
+            cluster_id=cluster_id, zone_id=zone_id)
+
+    def find_started_job(self, experiment_id: str, config_name: str,
+                         proj_id: str | None = None,
+                         projset_id: str | None = None,
+                         page_size: int = 100, max_pages: int = 5) -> dict | None:
+        """Newest job of ``config_name`` under an experiment, or None.
+
+        The start endpoint does not always return a job ID; job/select only
+        filters precisely on ``jobId``, so the config name and ``createdTime``
+        are matched client-side.
+        """
+        if projset_id is None:
+            projset_id = self._probe_job_select_projset(experiment_id,
+                                                        proj_id=proj_id)
+        matches = [
+            job for job in paginate(
+                lambda page: self.experiment_jobs(
+                    experiment_id, page=page, page_size=page_size,
+                    proj_id=proj_id, projset_id=projset_id),
+                page_size=page_size, max_pages=max_pages)
+            if job.get("configName") == config_name
+        ]
+        if not matches:
+            return None
+        return max(matches, key=lambda job: int(job.get("createdTime") or 0))
 
     def resolve_project_context(self, project_set_name: str | None = None,
                                 project_name: str | None = None) -> tuple[str | None, str | None]:
@@ -606,6 +804,70 @@ class PlatformAPI(JiudingRest):
                 "free": total - used,
             })
         return rows
+
+
+OWNERSHIP_LEVELS = ("department", "special", "module", "item")
+
+
+def experiment_request(document: dict) -> dict:
+    """The request document the write endpoints validate.
+
+    ``experiment/select`` returns a row keyed by ``experimentName`` but the
+    create/update requests require ``name`` (length >= 1); the platform's own
+    frontend sends both. Everything else is echoed back unchanged.
+    """
+    request = dict(document)
+    if not request.get("name"):
+        name = request.get("experimentName") or request.get("name") or ""
+        request["name"] = name
+    return request
+
+
+def flatten_ownership(tree: dict | None) -> list[dict]:
+    """Selectable approval items (level ``item``), depth-first.
+
+    ``path`` is the name path (部门/专项/模块/事项); the tree's own ``path``
+    field is an ID path and must not be used for ``approvalInfo``.
+    """
+    items: list[dict] = []
+
+    def walk(nodes, names):
+        for node in nodes or []:
+            if not isinstance(node, dict):
+                continue
+            level = node.get("level")
+            current = dict(names)
+            if level in OWNERSHIP_LEVELS:
+                current[level] = node.get("name") or ""
+            children = node.get("children") or []
+            if level == "item":
+                path = "/".join(current[key] for key in OWNERSHIP_LEVELS
+                                if current.get(key))
+                items.append({
+                    "item_id": str(node.get("id") or ""),
+                    "path": path,
+                    "department": current.get("department", ""),
+                    "special": current.get("special", ""),
+                    "module": current.get("module", ""),
+                    "item": current.get("item", ""),
+                    "id_path": node.get("path") or "",
+                    "due_date": node.get("dueDate") or "",
+                    "owner": node.get("owner") or "",
+                })
+            walk(children, current)
+
+    walk((tree or {}).get("tree"), {})
+    return items
+
+
+def format_ownership_items(items: list[dict], limit: int = 20) -> str:
+    """``<id> <path>`` pairs for error messages (truncated for long trees)."""
+    if not items:
+        return "(no approval items)"
+    shown = [f"{item['item_id']} {item['path']}" for item in items[:limit]]
+    if len(items) > limit:
+        shown.append(f"... {len(items) - limit} more; run 'jrun ownership'")
+    return "; ".join(shown)
 
 
 def queue_location_info(queue: dict) -> dict:

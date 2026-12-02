@@ -35,7 +35,7 @@ search:
       # (model, count) pairs, matched by position, in preference order.
       # A scalar count applies to every model.
       accelerator_model: [NVIDIA_A100-SXM4-40GB, NVIDIA_V100-PCIE-32GB]
-      accelerator_count: [1, 1]
+      accelerator_count: [0, 0]
       # Shared by every pair: size for the largest one.
       cpu_cores: 8
       mem_gib: 64
@@ -45,8 +45,11 @@ search:
     run_options:              # required because public is allowed
       duration_hours: 12
       queue_priority_mode: normal
-      usage_desc: auto placement example
+      # At least 50 characters; over 72 hours needs queue_priority_mode: high.
+      usage_desc: auto placement example for the safety evaluation suite job run
       enable_checkpoint: false
+      # Approval item (审批事项) ID: run `jrun ownership` to list yours.
+      ownership: 207
 
   params:
     - name: data

@@ -1,5 +1,4 @@
 # jrun remote-submission service.
-#   cp /client-tools/airsctl ./airsctl     # from a jiuding pod
 #   cp .env.example .env && $EDITOR .env  # AIRS_AK / AIRS_SK / project sets
 #   docker compose up -d --build
 services:

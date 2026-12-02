@@ -15,7 +15,7 @@ resolve in order:
   1. explicit ak/sk arguments, then AIRS_AK / AIRS_SK environment variables
   2. ~/.jrun/auth.json (written by `jrun login`)
   3. /etc/accesskey/{user-ak,user-sk} (base64-encoded, mounted on jiuding pods)
-  4. /tmp/.airs/.token (airsctl's cached token, used as-is)
+  4. /tmp/.airs/.token (a legacy token cache left on jiuding pods, used as-is)
 
 A token exchanged from AK/SK is re-exchanged shortly before its
 ``expiresIn`` runs out, so long-running processes keep working.
@@ -43,13 +43,20 @@ SHARED_QUEUE_JOB_COUNT_PATH = "/api/v1/shared-queue/job-count"
 SHARED_QUEUE_CONFIG_PATH = "/api/v1/shared-queue/config"
 PROJSETS_SELECT_JOINED_PATH = "/api/v1/projsets/select-joined"
 EXPERIMENT_PATH = "/api/v1/experiment"
+EXPERIMENT_SELECT_PATH = "/api/v1/experiment/select"
 EXPERIMENT_DELETE_PATH = "/api/v1/experiment/delete"
+APPROVAL_OWNERSHIP_TREE_PATH = "/api/v1/approval/project-ownership/tree"
+JOB_CREATE_PATH = "/api/v1/job"
 JOB_SELECT_PATH = "/api/v1/job/select"
+JOB_CANCEL_PATH = "/api/v1/job/cancel"
+JOB_ARCHIVE_PATH = "/api/v1/job/archive"
 JOB_SNAPSHOTS_PATH = "/api/v1/job-snapshots/select"
 
 DEFAULT_AUTH_FILE = Path.home() / ".jrun" / "auth.json"
 ETC_ACCESSKEY_DIR = Path("/etc/accesskey")
-AIRSCTL_TOKEN_FILE = Path("/tmp/.airs/.token")
+LEGACY_TOKEN_FILE = Path("/tmp/.airs/.token")
+# Old name kept for one release; the file is a pod-side token cache.
+AIRSCTL_TOKEN_FILE = LEGACY_TOKEN_FILE
 
 _SIGNATURE_ALGORITHM = "AIRS-HMAC-SHA256"
 # Re-exchange an AK/SK token this many seconds before it expires.
@@ -200,9 +207,10 @@ class JiudingRest:
         except json.JSONDecodeError as e:
             raise ApiError(path, message=f"invalid JSON response: {text[:200]}") from e
 
-    def _post(self, path: str, body: dict, proj_id: str | None = None,
-              projset_id: str | None = None, cluster_id: str | None = None,
-              zone_id: str | None = None) -> dict:
+    def _context_headers(self, proj_id: str | None = None,
+                         projset_id: str | None = None,
+                         cluster_id: str | None = None,
+                         zone_id: str | None = None) -> dict:
         headers = {"AIRS-Token": self._resolve_token()}
         if proj_id:
             headers["Airs-Proj-id"] = proj_id
@@ -212,7 +220,13 @@ class JiudingRest:
             headers["AIRS-Cluster-ID"] = cluster_id
         if zone_id:
             headers["AIRS-Zone-ID"] = zone_id
-        return self._request("POST", path, body, headers)
+        return headers
+
+    def _post(self, path: str, body: dict, **context) -> dict:
+        return self._request("POST", path, body, self._context_headers(**context))
+
+    def _put(self, path: str, body: dict, **context) -> dict:
+        return self._request("PUT", path, body, self._context_headers(**context))
 
     # --- endpoints (raw request/response) ---
 
@@ -229,9 +243,21 @@ class JiudingRest:
         """POST /queue/select: dedicated queues (projset-scoped)."""
         return self._post(QUEUE_SELECT_PATH, body, **context)
 
+    def job_create(self, body: dict, **context) -> dict:
+        """POST /job: start one installed config as a job."""
+        return self._post(JOB_CREATE_PATH, body, **context)
+
     def job_select(self, body: dict, **context) -> dict:
         """POST /job/select: jobs filtered by queue or experiment (projset-scoped)."""
         return self._post(JOB_SELECT_PATH, body, **context)
+
+    def job_cancel(self, body: dict, **context) -> dict:
+        """POST /job/cancel: stop running jobs (``jobIds`` list)."""
+        return self._post(JOB_CANCEL_PATH, body, **context)
+
+    def job_archive(self, body: dict, **context) -> dict:
+        """POST /job/archive: archive ended jobs (``jobIds`` list)."""
+        return self._post(JOB_ARCHIVE_PATH, body, **context)
 
     def shared_queue_list(self, body: dict, **context) -> dict:
         """POST /shared-queue/list: public/idle shared pools."""
@@ -248,6 +274,18 @@ class JiudingRest:
     def experiment_create(self, body: dict, **context) -> dict:
         """POST /experiment."""
         return self._post(EXPERIMENT_PATH, body, **context)
+
+    def experiment_select(self, body: dict, **context) -> dict:
+        """POST /experiment/select: experiment list and detail (projset-scoped)."""
+        return self._post(EXPERIMENT_SELECT_PATH, body, **context)
+
+    def experiment_update(self, experiment_id: str, body: dict, **context) -> dict:
+        """PUT /experiment/{id}: full replacement of one experiment document."""
+        return self._put(f"{EXPERIMENT_PATH}/{experiment_id}", body, **context)
+
+    def approval_ownership_tree(self, body: dict | None = None, **context) -> dict:
+        """POST /approval/project-ownership/tree (projset-scoped)."""
+        return self._post(APPROVAL_OWNERSHIP_TREE_PATH, body or {}, **context)
 
     def experiment_delete(self, body: dict, **context) -> dict:
         """POST /experiment/delete (archive semantics)."""

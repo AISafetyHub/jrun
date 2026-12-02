@@ -115,8 +115,39 @@ class AccessControl:
                 if any(str(r.get("model", "")).lower() in models
                        for r in q.get("resources") or [])}
 
-    def check_jobs(self, caller: Caller, token: str, planned: list[dict]):
-        """Raise Forbidden unless every planned job is allowed for the caller."""
+    def _ownership_items(self, projset_id: str, cache: dict) -> set:
+        """Approval item IDs the service account may submit under."""
+        key = ("ownership", projset_id)
+        if key not in cache:
+            try:
+                data = self.runner.run_json(
+                    ["ownership", "--json", "--projset-id", projset_id])
+            except JrunError as e:
+                raise Forbidden(
+                    f"cannot read the service's approval items: {e}") from e
+            cache[key] = {str(item.get("item_id")) for item in data.get("items") or []}
+        return cache[key]
+
+    def _check_ownership(self, name: str, job: dict, shared_options: dict | None,
+                         projset_id: str, cache: dict):
+        """A public job must name an approval item the service account can use."""
+        options = job.get("run_options") or shared_options or {}
+        item_id = str(options.get("ownership") or "").strip()
+        if not item_id:
+            raise Forbidden(f"job '{name}': public jobs need run_options.ownership "
+                            "(an approval item ID)")
+        if item_id not in self._ownership_items(projset_id, cache):
+            raise Forbidden(
+                f"job '{name}': approval item '{item_id}' is not available to the "
+                "service account")
+
+    def check_jobs(self, caller: Caller, token: str, planned: list[dict],
+                   run_options: dict | None = None):
+        """Raise Forbidden unless every planned job is allowed for the caller.
+
+        ``run_options`` are the rewritten config's (job or job_template)
+        options; a plan row without its own run_options falls back to them.
+        """
         if not planned:
             raise Forbidden("nothing to submit")
         cache: dict = {}
@@ -137,6 +168,8 @@ class AccessControl:
             if not projset_id:
                 raise Forbidden(f"job '{name}': you are not a member of project set "
                                 f"'{projset}'")
+            if category == "public":
+                self._check_ownership(name, job, run_options, projset_id, cache)
             visible = self._visible_queues(token, projset_id, category, cache)
             if job.get("auto"):
                 models = {str(m).lower() for m, _ in job.get("accelerator_choices") or []}

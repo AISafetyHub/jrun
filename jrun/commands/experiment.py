@@ -51,16 +51,22 @@ def experiment_list():
     """List all experiments on the platform."""
     platform = PlatformClient()
     try:
-        result = platform.experiment_list()
-        if result.returncode == 0 and result.stdout:
-            click.echo(result.stdout)
-        else:
-            if result.stderr:
-                click.echo(f"Error: {result.stderr.strip()}", err=True)
-            else:
-                click.echo("No experiments found.")
+        rows = platform.list_experiments()
     except PlatformError as e:
         fail(e)
+    if not rows:
+        click.echo("No experiments found.")
+        return
+    rows.sort(key=lambda row: row.get("experimentName") or "")
+    width = max(len(row.get("experimentName") or "") for row in rows)
+    click.echo(f"{'NAME':<{width}}  {'ID':<36}  {'JOBS':>5}  {'CONFIGS':>7}")
+    for row in rows:
+        click.echo(
+            f"{row.get('experimentName') or '':<{width}}  "
+            f"{row.get('experimentId') or '':<36}  "
+            f"{int(row.get('totalJobCount') or 0):>5}  "
+            f"{len(platform.experiment_configs(row)):>7}"
+        )
 
 
 def _resolve_experiment_or_fail(platform: PlatformClient, name_or_id: str) -> dict:
@@ -84,8 +90,8 @@ def experiment_jobs(name_or_id, status, proj_id, projset_id):
     """
     platform = PlatformClient()
     exp = _resolve_experiment_or_fail(platform, name_or_id)
-    exp_id = exp["experiment_id"]
-    exp_name = exp.get("experiment_name") or name_or_id
+    exp_id = exp["experimentId"]
+    exp_name = exp.get("experimentName") or name_or_id
 
     api = PlatformAPI()
     try:
@@ -131,8 +137,8 @@ def experiment_delete(name_or_id, yes, proj_id, projset_id):
     """
     platform = PlatformClient()
     exp = _resolve_experiment_or_fail(platform, name_or_id)
-    exp_id = exp["experiment_id"]
-    exp_name = exp.get("experiment_name") or name_or_id
+    exp_id = exp["experimentId"]
+    exp_name = exp.get("experimentName") or name_or_id
 
     if not yes:
         click.confirm(f"Delete experiment '{exp_name}' (id={exp_id})?", abort=True)

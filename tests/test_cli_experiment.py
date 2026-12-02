@@ -39,7 +39,7 @@ class TestExperimentCreate:
         config.write_text(SPEC_CONFIG)
 
         mock_platform = MagicMock()
-        mock_platform.find_experiment.return_value = {"experiment_id": "existing-eid"}
+        mock_platform.find_experiment.return_value = {"experimentId": "existing-eid"}
         mock_platform_cls.return_value = mock_platform
         mock_api = MagicMock()
         mock_api.find_queue.return_value = SAMPLE_QUEUE
@@ -83,9 +83,13 @@ class TestExperimentList:
     @patch("jrun.commands.experiment.PlatformClient")
     def test_lists_experiments(self, mock_platform_cls, runner):
         mock_platform = MagicMock()
-        mock_platform.experiment_list.return_value = MagicMock(
-            returncode=0, stdout="exp-a\nexp-b", stderr=""
-        )
+        mock_platform.list_experiments.return_value = [
+            {"experimentId": "eid-a", "experimentName": "exp-a",
+             "advanceConfigInfos": [{"configName": "c1"}], "totalJobCount": 3},
+            {"experimentId": "eid-b", "experimentName": "exp-b",
+             "advanceConfigInfos": []},
+        ]
+        mock_platform.experiment_configs.side_effect = lambda row: row["advanceConfigInfos"]
         mock_platform_cls.return_value = mock_platform
 
         result = runner.invoke(cli, ["experiment", "list"])
@@ -93,6 +97,8 @@ class TestExperimentList:
         assert result.exit_code == 0
         assert "exp-a" in result.output
         assert "exp-b" in result.output
+        assert "eid-a" in result.output
+        assert "3" in result.output
 
     @patch("jrun.commands.experiment.PlatformClient")
     def test_top_level_list_removed(self, mock_platform_cls, runner):
@@ -101,7 +107,7 @@ class TestExperimentList:
 
 
 class TestExperimentJobs:
-    EXP = {"experiment_id": "eid-1", "experiment_name": "my-exp"}
+    EXP = {"experimentId": "eid-1", "experimentName": "my-exp"}
     JOBS = [
         {"id": "j-1", "configName": "train-lr0.01", "status": "Running",
          "createdTime": "1788362902921", "queueName": "q1"},
@@ -201,7 +207,7 @@ class TestExperimentJobs:
 
 
 class TestExperimentDelete:
-    EXP = {"experiment_id": "eid-1", "experiment_name": "my-exp"}
+    EXP = {"experimentId": "eid-1", "experimentName": "my-exp"}
 
     @patch("jrun.commands.experiment.PlatformAPI")
     @patch("jrun.commands.experiment.PlatformClient")

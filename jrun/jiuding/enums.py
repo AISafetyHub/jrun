@@ -1,8 +1,6 @@
 """Enum values of the jiuding platform (see docs/platform-api.md).
 
-Plain constants with no jrun logic. The REST API accepts enum *names*; the
-``airsctl experiment modify`` JSON (plain encoding/json) needs the integer
-values.
+Plain constants with no jrun logic. The REST API accepts enum *names*.
 """
 
 
@@ -58,7 +56,7 @@ def blocks_on_waiting(strategy) -> bool:
         return True
 
 
-# Queue categories: REST enum names and airsctl integer values.
+# Queue categories: REST enum names (the values are the platform's numbers).
 QUEUE_CATEGORY_DEDICATED = "QUEUE_CATEGORY_DEDICATED"
 QUEUE_CATEGORY_PUBLIC = "QUEUE_CATEGORY_PUBLIC"
 QUEUE_CATEGORY_IDLE = "QUEUE_CATEGORY_IDLE"
@@ -68,7 +66,7 @@ QUEUE_CATEGORY_VALUES = {
     QUEUE_CATEGORY_IDLE: 2,
 }
 
-# airs.v1.common.RepoTypes (image_region).
+# airs.v1.common.RepoTypes (image_region): the enum names the REST API takes.
 IMAGE_REGION_VALUES = {"PUBLIC": 1, "PRIVATE": 2}
 
 
@@ -87,7 +85,5 @@ class AccessMode:
     READ_WRITE = 1
 
 
-# storage_info entries in the order the platform writes them.
+# storageInfo entries in the order the platform writes them.
 DEFAULT_DIRECTORY_ORDER = (DirectoryType.HOME, DirectoryType.PROJECT, DirectoryType.PROJSET)
-# Storage medium of the default directories (as returned by airsctl).
-DEFAULT_STORAGE_MEDIUM = 1

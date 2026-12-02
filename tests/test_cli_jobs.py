@@ -12,9 +12,9 @@ class TestRemove:
     @patch("jrun.commands.jobs.PlatformClient")
     def test_remove_running_job_stops_it_before_cancel(self, mock_platform_cls, runner,
                                                        project_dir, monkeypatch):
-        # Regression: remove used to only `job cancel` (which airsctl refuses
-        # for jobs that have not ended), so running jobs kept running while
-        # they vanished from the tracker.
+        # Regression: remove used to only archive the job (the platform
+        # refuses that for jobs that have not ended), so running jobs kept
+        # running while they vanished from the tracker.
         monkeypatch.chdir(project_dir)
         monkeypatch.setattr("jrun.tracking.time.sleep", lambda s: None)
         _write_tracker(project_dir, {

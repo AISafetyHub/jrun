@@ -4,7 +4,7 @@ import pytest
 
 from jrun_server.access import AccessControl, Forbidden
 from jrun_server.service import BadRequest, Service
-from server_fakes import CALLER, CALLER_TOKEN, FakeRunner, queues
+from server_fakes import APPROVAL_ITEMS, CALLER, CALLER_TOKEN, FakeRunner, queues
 
 CONFIG = {
     "experiment": {"name": "exp", "image": "img", "project_set_name": "baai-safety"},
@@ -12,7 +12,8 @@ CONFIG = {
     "search": {"name": "s", "job_template": {
         "name": "t_{lr}", "command": "echo $X",
         "resource_config": {"queue_name": "Public-Pool-H100", "queue_category": "public"},
-        "run_options": {"duration_hours": 1, "usage_desc": "x", "queue_priority_mode": "high"}},
+        "run_options": {"duration_hours": 1, "usage_desc": "x", "queue_priority_mode": "high",
+                        "ownership": "366"}},
         "params": [{"name": "lr", "values": [1, 2]}]},
 }
 PLAN = {"jobs": [{"name": "t_1", "queue_name": "Public-Pool-H100", "queue_category": "public",
@@ -28,6 +29,7 @@ def submit_responses(args, cwd, token):
 @pytest.fixture
 def service(settings):
     runner = FakeRunner({("whoami",): CALLER, ("queues",): queues("Public-Pool-H100"),
+                         ("ownership",): APPROVAL_ITEMS,
                          ("submit",): submit_responses})
     return Service(settings, runner, clock=lambda: 1.0)
 
@@ -47,8 +49,10 @@ class TestSubmit:
         assert real["args"][2:] == ["--yes", "--json", "--only=t_1", "--overwrite"]
         # the access check ran as the caller, between plan and submit
         names = [c["args"][0] for c in runner.calls]
-        assert names == ["whoami", "submit", "queues", "submit"]
+        assert names == ["whoami", "submit", "ownership", "queues", "submit"]
         assert runner.calls_for("queues")[0]["token"] == CALLER_TOKEN
+        # the approval item is checked against the service account's tree
+        assert runner.calls_for("ownership")[0]["token"] is None
 
     def test_written_config_is_rewritten_and_escaped(self, service):
         service.submit(CALLER_TOKEN, {"config": CONFIG, "only": ["t_1"]})

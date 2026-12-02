@@ -90,8 +90,6 @@ def startup_checks(settings: Settings, runner: JrunRunner, which=shutil.which) -
     """Fail fast on a misconfigured service; returns the service account."""
     if which(settings.jrun_bin) is None:
         raise SystemExit(f"jrun-server: '{settings.jrun_bin}' not found on PATH")
-    if which("airsctl") is None:
-        raise SystemExit("jrun-server: airsctl not found on PATH")
     try:
         account = runner.run_json(["whoami", "--json"])
     except JrunError as e:

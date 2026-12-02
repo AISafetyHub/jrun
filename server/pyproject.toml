@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "jrun-server"
-version = "0.1.0"
+version = "0.2.0"
 description = "Remote-submission service for jrun (submits jobs with a service account)"
 requires-python = ">=3.10"
 # The service drives the `jrun` CLI as a subprocess and does not import it:

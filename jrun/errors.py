@@ -4,18 +4,26 @@ class JrunError(Exception):
 
 
 class PlatformError(JrunError):
-    """airsctl command failed."""
+    """A platform operation failed (the PlatformClient boundary exception)."""
 
-    def __init__(self, command: str, returncode: int, stderr: str = "", stdout: str = ""):
+    def __init__(self, command: str, returncode: int = 1, stderr: str = "", stdout: str = ""):
         self.command = command
         self.returncode = returncode
         self.stderr = stderr
         self.stdout = stdout
         detail = stderr.strip() or stdout.strip()
-        msg = f"airsctl {command} failed (rc={returncode})"
+        msg = f"platform {command} failed"
+        if returncode:
+            msg += f" (rc={returncode})"
         if detail:
             msg += f": {detail}"
         super().__init__(msg)
+
+    @classmethod
+    def from_api_error(cls, command: str, error: "ApiError") -> "PlatformError":
+        """Wrap a REST ``ApiError`` in the exception the services catch."""
+        return cls(command, error.status_code or 1,
+                   stderr=error.message or str(error))
 
 
 class ConfigError(JrunError):

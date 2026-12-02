@@ -51,6 +51,10 @@ class FakeAPI:
     def resolve_project_context(self, project_set_name=None, project_name=None):
         return ("p1", "ps1") if project_set_name else (None, None)
 
+    def ownership_items(self, proj_id=None, projset_id=None):
+        return [{"item_id": "366", "department": "d", "special": "s",
+                 "module": "m", "item": "i", "path": "d/s/m/i"}]
+
     def list_category_queues(self, category, proj_id=None, projset_id=None):
         self.list_calls.append(category)
         return self.dedicated if category == "QUEUE_CATEGORY_DEDICATED" else self.shared

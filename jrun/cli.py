@@ -7,7 +7,7 @@ from jrun.commands import register
 
 @click.group()
 def cli():
-    """jrun - Job submission and management CLI for airsctl."""
+    """jrun - Job submission and management CLI for the jiuding platform."""
     pass
 
 

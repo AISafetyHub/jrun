@@ -46,6 +46,8 @@ ROLE_KEYS = {
     "fb_mem_gib", "accelerator_mem_gib", "cpu_model", "extra_label_info",
 }
 MOUNT_KEYS = {"home", "project", "projset"}
+RUN_OPTIONS_KEYS = {"duration_hours", "usage_desc", "queue_priority_mode",
+                    "enable_checkpoint", "ownership"}
 
 _CATEGORY_ALIASES = {
     "dedicated": "dedicated", "queue_category_dedicated": "dedicated",
@@ -95,10 +97,23 @@ def _check_image_region(where: str, data: dict):
         raise RewriteError(f"{where}.image_region must be PUBLIC through the remote service")
 
 
+def _check_run_options(where: str, options) -> None:
+    """run_options: only jrun's own fields, with a scalar approval item ID."""
+    if options is None:
+        return
+    if not isinstance(options, dict):
+        raise RewriteError(f"{where}.run_options must be a mapping")
+    _check_keys(f"{where}.run_options", options, RUN_OPTIONS_KEYS)
+    ownership = options.get("ownership")
+    if ownership is not None and not isinstance(ownership, (str, int)):
+        raise RewriteError(f"{where}.run_options.ownership must be an approval item ID")
+
+
 def _rewrite_job(where: str, job: dict, allowed: list[str]) -> bool:
     """Validate one job (or job_template); returns whether it sets a category."""
     _check_keys(where, job, JOB_KEYS)
     _check_image_region(where, job)
+    _check_run_options(where, job.get("run_options"))
     rc = job.get("resource_config")
     if rc is None:
         return False

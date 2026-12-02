@@ -276,18 +276,21 @@ class Project:
     def extract_platform_ids(experiment_json: dict) -> dict | None:
         projset_id = experiment_json.get("projset_id") or experiment_json.get("projsetId")
         proj_id = experiment_json.get("proj_id") or experiment_json.get("projId")
-        user_id = experiment_json.get("creator_id") or experiment_json.get("user_id")
+        user_id = (experiment_json.get("creator_id")
+                   or experiment_json.get("creatorId")
+                   or experiment_json.get("user_id")
+                   or experiment_json.get("userId"))
 
-        storage = experiment_json.get("storage_info", [])
+        storage = experiment_json.get("storage_info") or experiment_json.get("storageInfo") or []
         if user_id is None:
             for entry in storage:
-                if entry.get("user_id") is not None:
-                    user_id = entry["user_id"]
+                if entry.get("user_id") is not None or entry.get("userId") is not None:
+                    user_id = entry.get("user_id") or entry.get("userId")
                     break
 
         if not projset_id or not proj_id:
             for entry in storage:
-                volumes_path = entry.get("volumes_path", "")
+                volumes_path = entry.get("volumes_path") or entry.get("volumesPath") or ""
                 match = re.search(r"/([0-9a-f-]{36})_([0-9a-f-]{36})/", volumes_path)
                 if match:
                     projset_id = projset_id or match.group(1)
@@ -307,6 +310,7 @@ class Project:
                 experiment_json.get("proj_name")
                 or experiment_json.get("project_name")
                 or experiment_json.get("projectName")
+                or experiment_json.get("projName")
             ),
             "clusterName": experiment_json.get("cluster_name") or experiment_json.get("clusterName"),
             "zoneName": experiment_json.get("zone_name") or experiment_json.get("zoneName"),

@@ -41,6 +41,17 @@ SHARED_CATEGORIES = frozenset({PUBLIC, IDLE})
 # queues accept any priority.
 CATEGORY_PRIORITY = {PUBLIC: "high", IDLE: "low"}
 
+# Public-queue approval constraints enforced by the platform (approvalInfo).
+# usage_desc is counted in NON-WHITESPACE characters (the platform's
+# ApprovalEntityIDInvalid check ignores spaces).
+USAGE_DESC_MIN_CHARS = 50
+MAX_NORMAL_PRIORITY_HOURS = 72
+
+
+def usage_desc_length(value: str | None) -> int:
+    """Characters the platform counts for ``usage_desc`` (whitespace ignored)."""
+    return sum(1 for ch in (value or "") if not ch.isspace())
+
 # resource_config.queue_name values with special meaning.
 LOCAL_QUEUE = "local"
 AUTO_QUEUE = "auto"
@@ -74,11 +85,6 @@ def normalize_queue_categories(value) -> tuple[str, ...]:
     return (normalize_queue_category(value),)
 
 
-def queue_category_value(value: str | None) -> int:
-    """Return the protobuf enum number used by airsctl modify JSON."""
-    return QUEUE_CATEGORY_VALUES[normalize_queue_category(value)]
-
-
 def queue_category_alias(value: str | None) -> str:
     """Short user-facing name (dedicated/public/idle) for a category."""
     return normalize_queue_category(value).replace("QUEUE_CATEGORY_", "").lower()
@@ -87,8 +93,7 @@ def queue_category_alias(value: str | None) -> str:
 # --- image regions --------------------------------------------------------
 
 DEFAULT_IMAGE_REGION = "PUBLIC"
-# airs.v1.common.RepoTypes: the REST API accepts enum names, but the airsctl
-# experiment-modify JSON file needs the integer value.
+# airs.v1.common.RepoTypes: valid image_region names.
 IMAGE_REGION_VALUES = platform_enums.IMAGE_REGION_VALUES
 
 
@@ -212,12 +217,14 @@ DETAIL_FIELDS = (
 
 @dataclass
 class RunOptions:
-    """Options passed to ``airsctl job run`` for shared queues."""
+    """Options for starting a job, including public-queue approval metadata."""
 
     duration_hours: float | None = None
     enable_checkpoint: bool | None = None
     queue_priority_mode: str | None = None
     usage_desc: str | None = None
+    # Approval item ID (审批事项) from `jrun ownership`; required for public.
+    ownership: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "RunOptions":
@@ -235,25 +242,41 @@ class RunOptions:
             duration = float(duration)
             if duration <= 0:
                 raise ValueError("duration_hours must be greater than zero")
+        ownership = d.get("ownership")
+        if ownership is not None:
+            ownership = str(ownership).strip() or None
         return cls(
             duration_hours=duration,
             enable_checkpoint=d.get("enable_checkpoint"),
             queue_priority_mode=mode,
             usage_desc=d.get("usage_desc"),
+            ownership=ownership,
         )
 
     def to_dict(self) -> dict:
         return _to_dict(self)
 
     def validate_for_category(self, category: str | None):
-        if normalize_queue_category(category) != "QUEUE_CATEGORY_PUBLIC":
+        if normalize_queue_category(category) != PUBLIC:
             return
         missing = [
-            name for name in ("duration_hours", "usage_desc", "queue_priority_mode")
+            name for name in
+            ("duration_hours", "usage_desc", "queue_priority_mode", "ownership")
             if not getattr(self, name)
         ]
         if missing:
             raise ValueError("public queue requires run_options: " + ", ".join(missing))
+        length = usage_desc_length(self.usage_desc)
+        if length < USAGE_DESC_MIN_CHARS:
+            raise ValueError(
+                f"public queue usage_desc must be at least {USAGE_DESC_MIN_CHARS} "
+                f"non-whitespace characters (got {length}): describe what the task "
+                "does and what it delivers")
+        if self.duration_hours > MAX_NORMAL_PRIORITY_HOURS \
+                and self.queue_priority_mode != "high":
+            raise ValueError(
+                f"public queue duration_hours > {MAX_NORMAL_PRIORITY_HOURS} requires "
+                "queue_priority_mode: high (higher-priority approval)")
 
 
 @dataclass

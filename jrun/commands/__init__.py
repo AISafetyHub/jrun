@@ -54,7 +54,7 @@ def echo_json(data):
 
 
 def register(cli):
-    from jrun.commands import experiment, inspect, jobs, misc, submit
+    from jrun.commands import experiment, inspect, jobs, misc, ownership, submit
 
-    for module in (misc, inspect, experiment, submit, jobs):
+    for module in (misc, inspect, ownership, experiment, submit, jobs):
         module.register(cli)

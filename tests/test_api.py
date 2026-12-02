@@ -739,3 +739,141 @@ class TestWhoami:
         opener = FakeOpener({"data": {}})
         with pytest.raises(ApiError, match="no user id"):
             PlatformAPI(opener=opener, token="t").whoami()
+
+
+SAMPLE_TREE = {
+    "departmentName": "Dept",
+    "levels": [
+        {"level": "department", "title": "部门", "depth": 1},
+        {"level": "special", "title": "专项", "depth": 2},
+        {"level": "module", "title": "模块", "depth": 3},
+        {"level": "item", "title": "事项", "depth": 4},
+    ],
+    "total": 1,
+    "tree": [
+        {"id": "1", "parentId": "0", "level": "department", "name": "Dept",
+         "path": "/1/", "children": [
+             {"id": "2", "parentId": "1", "level": "special", "name": "Spec",
+              "path": "/1/2/", "children": [
+                  {"id": "3", "parentId": "2", "level": "module", "name": "Mod",
+                   "path": "/1/2/3/", "children": [
+                       {"id": "4", "parentId": "3", "level": "item",
+                        "name": "Item A", "path": "/1/2/3/4/",
+                        "owner": "someone", "dueDate": "2027-01-01",
+                        "children": []},
+                   ]},
+                  {"id": "5", "parentId": "2", "level": "module",
+                   "name": "EmptyMod", "path": "/1/2/5/", "children": []},
+              ]},
+         ]},
+    ],
+}
+
+
+class TestOwnership:
+    def test_tree_is_projset_scoped_and_cached(self):
+        api, opener = _authed(SAMPLE_TREE)
+        api.ownership_items(projset_id="ps-1")
+        api.ownership_items(projset_id="ps-1")
+        assert len(opener.requests) == 1
+        request = opener.requests[0]
+        assert request.full_url.endswith("/api/v1/approval/project-ownership/tree")
+        assert request.headers["Airs-projset-id"] == "ps-1"
+
+    def test_items_use_name_path_and_only_items_are_selectable(self):
+        api, _ = _authed(SAMPLE_TREE)
+        items = api.ownership_items(projset_id="ps-1")
+        assert [item["item_id"] for item in items] == ["4"]
+        assert items[0]["path"] == "Dept/Spec/Mod/Item A"
+        assert items[0]["id_path"] == "/1/2/3/4/"
+        assert items[0]["due_date"] == "2027-01-01"
+
+    def test_resolve_returns_approval_ownership_object(self):
+        api, _ = _authed(SAMPLE_TREE)
+        assert api.resolve_ownership("4", projset_id="ps-1") == {
+            "itemId": "4", "department": "Dept", "special": "Spec",
+            "module": "Mod", "item": "Item A", "path": "Dept/Spec/Mod/Item A",
+        }
+
+    def test_unknown_item_lists_available(self):
+        api, _ = _authed(SAMPLE_TREE)
+        with pytest.raises(ValueError, match="unknown ownership item '999'.*4 Dept/Spec/Mod/Item A"):
+            api.resolve_ownership("999", projset_id="ps-1")
+
+
+class TestExperimentEndpoints:
+    DOC = {"experimentId": "e1", "experimentName": "exp", "advanceConfigInfos": []}
+
+    def test_get_experiment_returns_the_matching_document(self):
+        api, opener = _authed({"experimentSummaryInfos": [self.DOC],
+                               "paging": {"total": 1}})
+        assert api.get_experiment("e1", projset_id="ps-1") == self.DOC
+        body = _body(opener.requests[0])
+        assert body["experimentId"] == "e1"
+        assert body["paging"]["pageSize"] == 1
+
+    def test_get_experiment_ignores_other_rows(self):
+        api, _ = _authed({"experimentSummaryInfos": [{"experimentId": "other"}]})
+        assert api.get_experiment("e1", projset_id="ps-1") is None
+
+    def test_find_by_name_filters_fuzzy_server_results(self):
+        api, _ = _authed({"experimentSummaryInfos": [
+            {"experimentId": "a", "experimentName": "exp-h100"},
+            {"experimentId": "b", "experimentName": "exp"},
+        ]})
+        assert api.find_experiment_by_name("exp", projset_id="ps-1")["experimentId"] == "b"
+        api2, _ = _authed({"experimentSummaryInfos": [
+            {"experimentId": "a", "experimentName": "exp-h100"}]})
+        assert api2.find_experiment_by_name("exp", projset_id="ps-1") is None
+
+    def test_update_experiment_puts_full_document(self):
+        api, opener = _authed({"ok": True})
+        api.update_experiment("e1", {"experimentId": "e1", "name": "n"},
+                              projset_id="ps-1")
+        request = opener.requests[0]
+        assert request.get_method() == "PUT"
+        assert request.full_url.endswith("/api/v1/experiment/e1")
+        assert _body(request) == {"experimentId": "e1",
+                                  "createExperimentRequest": {"experimentId": "e1",
+                                                              "name": "n"}}
+
+    def test_update_experiment_sends_the_required_name(self):
+        # Regression: experiment/select returns experimentName, but the PUT
+        # request requires name (length >= 1); without it the platform
+        # answers 500 "invalid CreateExperimentRequest.Name".
+        api, opener = _authed({"ok": True})
+        api.update_experiment("e1", {"experimentId": "e1", "experimentName": "exp"},
+                              projset_id="ps-1")
+        document = _body(opener.requests[0])["createExperimentRequest"]
+        assert document["name"] == "exp"
+        assert document["experimentName"] == "exp"
+
+    def test_start_job_posts_the_job_body(self):
+        # airsctl job run: POST /job with the experiment identity, exactly one
+        # config, and jobOrigin JOB_ORIGIN_CLI (without it the platform tries
+        # to create an experiment and rejects the duplicate name).
+        api, opener = _authed({"jobId": "j1"})
+        document = {"experimentId": "e1", "experimentName": "exp",
+                    "experimentType": 1, "creatorId": "u1", "projId": "p1",
+                    "projsetId": "ps-1", "nativeCluster": "default-cluster",
+                    "restartPolicy": "Never", "trainFrame": "PyTorch",
+                    "storageInfo": [{"directoryType": 5}], "nameSpace": "airs"}
+        config = {"configName": "c", "confId": "conf-1", "command": "echo"}
+        api.start_job(document, config, projset_id="ps-1")
+        request = opener.requests[0]
+        assert request.get_method() == "POST"
+        assert request.full_url.endswith("/api/v1/job")
+        body = _body(request)
+        assert body["experimentId"] == "e1"
+        assert body["name"] == "exp"
+        assert body["jobOrigin"] == "JOB_ORIGIN_CLI"
+        assert body["confId"] == "conf-1"
+        assert body["confName"] == "c"
+        assert body["creatorId"] == body["experimentOwnerId"] == "u1"
+        assert body["advanceConfigInfos"] == [config]
+        assert body["header"]["context"]["projsetId"] == "ps-1"
+
+    def test_job_info_uses_job_id_filter(self):
+        api, opener = _authed({"jobInfos": [{"id": "j1", "status": "Running"}]})
+        assert api.job_info("j1", projset_id="ps-1")["status"] == "Running"
+        assert _body(opener.requests[0])["jobId"] == "j1"

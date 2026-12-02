@@ -186,6 +186,36 @@ class TestExtractPlatformIds:
             "zoneName": "dx-calc1-zonea",
         }
 
+    def test_rest_camelcase_job_row(self):
+        # Regression: job/select returns creatorId/projName/... (camelCase);
+        # requiring snake_case userId dropped the platform context, so the
+        # submitted job lost its URL in `jrun job status`.
+        data = {
+            "id": "8b88abda-3897-40f7-88b5-956ba5049205",
+            "status": "Running",
+            "projId": "e31a8bd7-5c5e-47d5-a070-4ab934bff3c9",
+            "projsetId": "a7d74c82-9265-41a6-a5c8-9828efde24ae",
+            "creatorId": "319832320808853520",
+            "projsetName": "baai-safety",
+            "projName": "baai-safety_research",
+            "clusterName": "dx-calc1",
+            "zoneName": "dx-calc1-zonea",
+        }
+        assert Project.extract_platform_ids(data) == {
+            "projsetId": "a7d74c82-9265-41a6-a5c8-9828efde24ae",
+            "projId": "e31a8bd7-5c5e-47d5-a070-4ab934bff3c9",
+            "userId": "319832320808853520",
+            "projsetName": "baai-safety",
+            "projectName": "baai-safety_research",
+            "clusterName": "dx-calc1",
+            "zoneName": "dx-calc1-zonea",
+        }
+
+    def test_rest_storage_info_user_id(self):
+        data = {"projsetId": "ps", "projId": "p",
+                "storageInfo": [{"directoryType": 5, "userId": "319832320808853520"}]}
+        assert Project.extract_platform_ids(data)["userId"] == "319832320808853520"
+
     def test_no_storage(self):
         assert Project.extract_platform_ids({}) is None
         assert Project.extract_platform_ids({"storage_info": []}) is None

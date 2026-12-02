@@ -298,7 +298,7 @@ def remove_tracked_jobs(project: Project, platform: PlatformClient, tracker: dic
                         sleep=None, remotes: RemoteRegistry | None = None) -> RemoveResult:
     """Stop, archive (cancel) and untrack jobs, and remove their configs.
 
-    ``airsctl job cancel`` only archives jobs that already ended, so active
+    The platform's cancel only archives jobs that already ended, so active
     jobs are stopped first and polled until they end (up to
     ``wait_seconds``). A job that is still active afterwards stays tracked
     (``still_active``) so a running job never silently leaves the tracker.

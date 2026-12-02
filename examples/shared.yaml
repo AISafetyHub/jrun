@@ -24,5 +24,6 @@ job:
   run_options:
     duration_hours: 12
     queue_priority_mode: normal
-    usage_desc: smoke test
+    usage_desc: smoke test of the shared public pool submission path for the safety suite
     enable_checkpoint: false
+    ownership: "replace-with-approval-item-id"   # from `jrun ownership`

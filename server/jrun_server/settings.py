@@ -25,7 +25,7 @@ class Settings:
     jrun_bin: str = "jrun"
     # Seconds a verified caller token is trusted before re-checking.
     identity_ttl: int = 300
-    # Timeout for one jrun invocation (a submit runs several airsctl calls).
+    # Timeout for one jrun invocation (a submit makes several platform calls).
     jrun_timeout: int = 900
 
     @classmethod

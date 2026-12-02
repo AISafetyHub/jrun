@@ -143,7 +143,6 @@ JSON，其余信息走 stderr，且**不会交互**：确认类提示按 `--yes`
 
 ```bash
 cd server
-cp /client-tools/airsctl ./airsctl      # 从九鼎开发环境拷贝 airsctl（已 gitignore）
 cp .env.example .env                    # 填 AIRS_AK / AIRS_SK / JRUN_SERVE_PROJECT_SETS
 docker compose up -d --build            # 或 docker build -t jrun-server . && docker run ...
 ```
@@ -158,13 +157,11 @@ docker run -d --name jrun-server -p 8080:8080 -v jrun-data:/data \
 - 环境变量：`AIRS_AK`/`AIRS_SK`（必填，服务账号）、`JRUN_SERVE_PROJECT_SETS`（必填，
   逗号分隔，服务账号须已加入）、`JRUN_SERVE_USERS`（可选 alias 白名单）、
   `JRUN_SERVE_CATEGORIES`（默认 `public`）、`JRUN_SERVE_DATA`（默认 `/data`）、
-  `JRUN_SERVE_PORT`、`JRUN_AIRSCTL_GATEWAY`（默认 `http://platform-multi.baai.ac.cn`）、
-  `JRUN_AIRSCTL_PROJSET_ID`/`JRUN_AIRSCTL_PROJ_ID`（airsctl 默认项目上下文，可选）。
-- 容器入口 `docker-entrypoint.sh` 模拟九鼎 pod：把 AK/SK 以 base64 写入
-  `/etc/accesskey/user-{ak,sk}`，把 `gateway-base-url` 写入
-  `/etc/downwardapi/annotations`；jrun 在 `JRUN_AIRSCTL_GATEWAY` 设置时为每次 airsctl
-  调用追加 `-u <gateway> -P <projset> -p <project>`（见 `docs/airsctl.md`）。
-- 启动检查：`jrun`、`airsctl` 在 PATH 上；服务账号 `jrun whoami` 成功；服务账号已加入
+  `JRUN_SERVE_PORT`。
+- 容器入口 `docker-entrypoint.sh` 模拟九鼎 pod 的凭据挂载：把 AK/SK 以 base64 写入
+  `/etc/accesskey/user-{ak,sk}`，jrun 的 REST 客户端直接读取（不再需要网关或
+  `JRUN_AIRSCTL_*` 变量）。
+- 启动检查：`jrun` 在 PATH 上；服务账号 `jrun whoami` 成功；服务账号已加入
   所有 `JRUN_SERVE_PROJECT_SETS`。
 - 本地开发：`cd server && uv run --extra dev pytest`；在仓库根目录运行
   `uv run pytest server/tests` 会额外执行白名单与 jrun 模型字段的一致性检查。
@@ -174,9 +171,9 @@ docker run -d --name jrun-server -p 8080:8080 -v jrun-data:/data \
 - 调用者的 token（有效期 2 小时）会发送给服务。服务前面务必加 TLS（反向代理），或只在
   内网暴露。服务不持久化调用者 token。
 - 任务以服务账号身份运行：其 project/projset 存储挂载按服务账号权限；home 已强制关闭。
-- 2026-11-27 实测：经公网网关（`-u`）的 airsctl 在不可达的集群内 endpoint 下仍可完成
-  experiment list/modify、job run/list/stop/cancel；`-P/-p` 生效；在 pod 上 `-t` 会被
-  忽略（airsctl 优先使用 `/etc/accesskey` / `/tmp/.airs/.token`）。在真正的非九鼎机器
-  上的容器测试需部署后验证。
+- 所有平台操作都直接走 REST（AK/SK 换 token，凭据来自 `/etc/accesskey`），不依赖
+  airsctl；容器在非九鼎机器上也能工作，只要网络可达平台。
+- 公共任务的 `run_options.ownership` 会用**服务账号**的审批事项树校验：调用者配置里的
+  itemId 若不在服务账号可选范围内，服务在提交前返回 403（错误里说明是审批事项问题）。
 - 容器重启会结束正在运行的 scheduler（服务端 `parallel_trials` / 等待名额的任务停在
   `Queued`），目前没有自动恢复。

@@ -21,6 +21,14 @@ _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 MAX_JOBS_PER_REQUEST = 500
 
 
+def _config_run_options(config: dict) -> dict:
+    """The rewritten config's run_options (single job or search template)."""
+    block = config.get("job")
+    if not isinstance(block, dict):
+        block = (config.get("search") or {}).get("job_template") or {}
+    return block.get("run_options") or {}
+
+
 class BadRequest(Exception):
     """Malformed request (HTTP 400)."""
 
@@ -89,7 +97,8 @@ class Service:
             # Plan with the service account (dry run: placement only, read-only).
             plan = self.runner.run_json(["submit", str(path), "--dry-run", "--json",
                                          *only_args], cwd=workspace)
-            self.access.check_jobs(caller, token, plan.get("jobs") or [])
+            self.access.check_jobs(caller, token, plan.get("jobs") or [],
+                                   run_options=_config_run_options(config))
             args = ["submit", str(path), "--yes", "--json", *only_args]
             if body.get("overwrite", True):
                 args.append("--overwrite")

@@ -43,7 +43,9 @@ search:
     run_options:
       duration_hours: 12
       queue_priority_mode: normal
-      usage_desc: remote submission example
+      usage_desc: remote submission example for the safety evaluation suite job
+      # from `jrun ownership`; must be available to the service account too
+      ownership: "replace-with-approval-item-id"
   params:
     - name: data
       values: [arc, gsm8k]

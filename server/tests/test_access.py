@@ -2,18 +2,20 @@ import pytest
 
 from jrun_server.access import AccessControl, AuthError, Forbidden
 from jrun_server.runner import JrunError
-from server_fakes import CALLER, CALLER_TOKEN, FakeRunner, queues
+from server_fakes import (APPROVAL_ITEMS, CALLER, CALLER_TOKEN, FakeRunner, queues)
 
 
 def access(settings, responses=None, clock=None):
-    runner = FakeRunner({("whoami",): CALLER, **(responses or {})})
+    runner = FakeRunner({("whoami",): CALLER, ("ownership",): APPROVAL_ITEMS,
+                         **(responses or {})})
     kwargs = {"clock": clock} if clock else {}
     return AccessControl(runner, settings, **kwargs), runner
 
 
 def job(**kw):
     row = {"name": "j", "queue_name": "Public-Pool-H100", "queue_category": "public",
-           "project_set_name": "baai-safety", "auto": False, "placement": None}
+           "project_set_name": "baai-safety", "auto": False, "placement": None,
+           "run_options": {"ownership": "366"}}
     row.update(kw)
     return row
 
