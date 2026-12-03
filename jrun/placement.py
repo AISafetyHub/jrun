@@ -38,7 +38,7 @@ from jrun.api import (PlatformAPI, filter_queues, queue_location_info,
                       shared_waiting_ahead, with_project_context)
 from jrun.errors import ApiError, ConfigError
 from jrun.jiuding.enums import blocks_on_waiting
-from jrun.models import (DEDICATED, SHARED_CATEGORIES,
+from jrun.models import (DEDICATED, IDLE, SHARED_CATEGORIES,
                          ExperimentSpec, Job, JobTarget, job_target,
                          queue_category_alias, total_replicas)
 
@@ -228,7 +228,8 @@ def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]
                         total=res.get("total") or 0, pool_key=pool_key,
                         budget_key=budget_key, waiting=waiting,
                         waiting_cards=waiting_cards,
-                        blocked=_blocked(waiting, waiting_cards, free[pool_key]),
+                        blocked=_blocked(category, waiting, waiting_cards,
+                                         free[pool_key]),
                     ))
         per_target.append(candidates)
     return per_target, free, budgets
@@ -236,22 +237,36 @@ def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]
 
 # --- planning (pure) ----------------------------------------------------------
 
-def _blocked(waiting: int | None, waiting_cards: int | None, free_cards: float) -> bool:
+def _blocked(category: str, waiting: int | None, waiting_cards: int | None,
+             free_cards: float) -> bool:
     """Whether jobs already waiting keep this queue from starting a new job.
 
     FIFO stops at the first job that does not fit, so a queue only unblocks on
     its own once everything waiting can be scheduled — i.e. while the waiting
     jobs ask for no more cards than are free. When the card sum is unknown the
     job count alone decides, as before.
+
+    Idle is judged on the waiting cards alone: idle jobs only run when the pool
+    is idle, and the platform's used-card figure does not count idle usage, so
+    the free-card count is not a usable signal there (see docs/platform-api.md).
     """
     if not waiting:
         return False
+    if category == IDLE:
+        return bool(waiting_cards)
     return waiting_cards is None or waiting_cards > free_cards
 
 
 def _available(cand: Candidate, free: dict) -> float:
     """Free cards left on this pool after the jobs already waiting take theirs."""
     return max(free.get(cand.pool_key, 0) - (cand.waiting_cards or 0), 0)
+
+
+def _starts_now(cand: Candidate, cards: int, free: dict) -> bool:
+    """Whether this candidate can start the job right away."""
+    if cand.category == IDLE:
+        return not cand.waiting_cards  # free cards are not trustworthy for idle
+    return _available(cand, free) >= cards
 
 
 def _options(request: _Request, free: dict):
@@ -309,7 +324,7 @@ def plan_placement(requests: list[_Request], free: dict, budgets: dict) -> Place
         for _, _, cand, model, count, cards in _options(request, free):
             if cand.blocked:
                 continue  # FIFO queue with jobs ahead: would not start now
-            if _available(cand, free) >= cards and has_slot(cand):
+            if _starts_now(cand, cards, free) and has_slot(cand):
                 free[cand.pool_key] = free.get(cand.pool_key, 0) - cards
                 take_slot(cand)
                 chosen[request.job.name] = Assignment(request.job, cand, model, count,

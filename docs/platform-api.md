@@ -1660,6 +1660,10 @@ WAIT_CARDS 列）：本接口不返回卡数，所以对 `queueingCount > 0` 的
 `job/select`（`queueId` + `job_state: [0]`），把每行 `totalAcceleratorCount` 相加，
 并按行自己的 `queueCategory` 分到对应模式。`job/select` 的 body 里写 `queueCategory`
 不生效（2026-12-03 实测：PUBLIC 和 IDLE 返回同样的 total），只能拿到行之后自己分。
+
+注意 `shared-queue/list` 的 `used` **不含闲时任务的占用**：`Public-Pool-NVIDIA-V100`
+上有两个闲时任务跑着、占 13 张卡，`used.acceleratorCount` 仍然是 0。所以闲时池的
+FREE 不可信，jrun 落位时对 idle 候选不看空闲卡，只按排队卡数判断（`placement._starts_now`）。
 共享资源池按 FIFO 处理，并按优先级区分（`api.shared_waiting_ahead()`）：公共任务
 （high）只排在等待中的公共任务之后，闲时任务（low）排在公共和闲时任务之后。`jrun queues` 只读取 `queue.queueId`
 和 `runningCount`；`PlatformAPI.shared_queue_budgets()`（auto 选队列和

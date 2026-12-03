@@ -132,12 +132,21 @@ class TestPreference:
 
 class TestCapacity:
     def test_public_and_idle_share_one_pool(self):
+        # Idle ignores the free-card count (the platform's used figure does not
+        # count idle usage), so it only holds back when cards are queued ahead.
         api = FakeAPI(shared=[shared_row("S", A100, 8, 0)])
         jobs = [auto_job(f"j{i}", A100, 8, category=["public", "idle"]) for i in range(2)]
         _, _, by_name = place(api, jobs)
         assert by_name["j0"].status == START
-        # The pool's 8 cards are taken; idle sees the same pool.
-        assert by_name["j1"].status == QUEUE
+        assert by_name["j1"].candidate.category == "QUEUE_CATEGORY_IDLE"
+        assert by_name["j1"].status == START
+
+    def test_idle_ignores_free_cards(self):
+        # Nothing free on paper, nothing waiting ahead: the idle job goes out and
+        # waits on the platform until the pool idles.
+        api = FakeAPI(shared=[shared_row("S", A100, 8, 8)])
+        _, _, by_name = place(api, [auto_job("j", A100, 4, category="idle")])
+        assert by_name["j"].status == START
 
     def test_budget_is_per_mode(self):
         api = FakeAPI(shared=[shared_row("S", A100, 32, 0)],
@@ -322,6 +331,15 @@ class TestFifo:
         api = FakeAPI(shared=[shared_row("S", A100, 16, 0)],
                       shared_waiting={(IDL, "id-S"): 2},
                       shared_cards={(IDL, "id-S"): 32})
+        _, _, by_name = place(api, [auto_job("j", A100, 8, category="idle")])
+        assert by_name["j"].status == QUEUE
+
+    def test_idle_queues_on_waiting_cards_even_with_free_capacity(self):
+        # Idle looks at the cards queued ahead, not at what is free: 32 free but
+        # a job with 4 cards waiting ahead still means it will not start first.
+        api = FakeAPI(shared=[shared_row("S", A100, 32, 0)],
+                      shared_waiting={(IDL, "id-S"): 1},
+                      shared_cards={(IDL, "id-S"): 4})
         _, _, by_name = place(api, [auto_job("j", A100, 8, category="idle")])
         assert by_name["j"].status == QUEUE
 
