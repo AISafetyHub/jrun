@@ -31,6 +31,16 @@ uv tool install -e .
 
 jrun no longer depends on `airsctl`: experiment lookup is `experiment/select`, the config working set is `PUT /experiment/{id}`, starting a job is `POST /job` with `jobOrigin: JOB_ORIGIN_CLI`, job state is `job/select`, and stop/archive are `POST /job/cancel` / `POST /job/archive`. All of it is documented in `docs/platform-api.md` (§8 and §14–§16).
 
+### Diagnosing a platform-API mismatch
+
+When a bug looks like the platform rejecting or reshaping something jrun sends (a 400 on a body that used to work, an unknown enum name, a field that arrives under a different key, a "field is required" on a value jrun already sets), the doc is the first suspect but not the last word. `docs/platform-api.md` records what was verified at the time it was written; the platform can drift. Re-capture the real traffic before theorising — in this order:
+
+1. **Capture `airsctl`.** It is no longer a runtime dependency, but it still speaks the same endpoints and the same gRPC-gateway envelope, so it is the cheapest oracle: run the equivalent operation (`airsctl experiment ...`, `airsctl job run ...`) against the same account and record the request it actually sends. Point it at a local logging proxy, or compare its behaviour with the same call made by hand. Whatever it sends a field under, in which enum spelling, with which required siblings, is ground truth for that moment. Note that jrun bypasses `http_proxy`/`https_proxy` while `airsctl` may honour them, so a proxy route to the platform can work for the capture and not for jrun itself.
+2. **Capture the platform UI.** If airsctl does not exercise the path (new page, new button, a shape only the frontend produces), reproduce the action in the platform web console with DevTools → Network open and copy the request as `curl`. This needs a browser-capable environment; from a bare shell, ask the user for the capture rather than guessing.
+3. **Write it down.** Fold the confirmed shape into `docs/platform-api.md` (and the mapping table if a new endpoint appears), implement against it, and add a test that would have caught the mismatch. A capture that is not in the doc is lost.
+
+`scripts/probe_platform.py` is the harness for this kind of work: it reuses the normal credential chain and prints redacted output, read-only probes run freely, and write probes require `--yes` and only touch experiments/jobs it created itself (`jrun-probe-*`) which it then cleans up. Never paste real `AIRS-Token` / `Authorization` / AK/SK values or raw captured headers into the repo, a commit, or an issue — record the shape of the request and redact the credential.
+
 `docs/remote-service.md` documents the remote-submission service: the `remote:` client flow, the HTTP protocol, the `--json` output contracts of `jrun whoami/queues/submit/job status/stop/remove` that the service parses, its access checks and config allowlists, and deployment. **Rule: changing any `--json` shape, the protocol, or the allowlists must update `jrun/` (client), `server/` (service), both test suites, and that doc together.**
 
 Maintenance docs like these live in `docs/` — put future docs of the same kind there too.
