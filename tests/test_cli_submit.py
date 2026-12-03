@@ -362,14 +362,16 @@ class TestAutoPlacement:
         monkeypatch.chdir(project_dir)
         api = _auto_api()
         api.shared_waiting = {("QUEUE_CATEGORY_PUBLIC", "id-A"): 3}
+        api.shared_cards = {("QUEUE_CATEGORY_PUBLIC", "id-A"): 24}
         with patch("jrun.commands.submit.PlatformAPI", return_value=api):
             result = runner.invoke(cli, ["submit", _write(tmp_path, AUTO_SEARCH), "--dry-run"])
         assert result.exit_code == 0, result.output
-        # Pool A shows 8 free cards but 3 jobs wait ahead: auto-a starts on V instead.
+        # Pool A shows 8 free cards but 3 jobs needing 24 wait ahead: auto-a
+        # starts on V instead.
         assert f"auto-a: public V (北京-大兴/可用区A) {V100} x8 - free cards, starts now" \
             in result.output
         assert (f"auto-b: public A (北京-大兴/可用区A) {A100} x8 - queued on the platform "
-                "(3 waiting ahead)") in result.output
+                "(3 waiting ahead, 24 cards)") in result.output
 
     def test_dry_run_without_credentials_still_previews(self, runner, project_dir, tmp_path,
                                                         monkeypatch):

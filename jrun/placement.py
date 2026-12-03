@@ -21,13 +21,15 @@ Placement order:
 Public and idle list the same physical pools, so free cards are tracked per
 pool (queue ID + model) while submit budgets are tracked per mode.
 
-FIFO queues: a queue that already has jobs waiting for resources cannot start
-a new job even when it shows free cards (the scheduler stops at the first
-job that does not fit). Such a candidate is "blocked": it is skipped for
-**start** and ranked by its waiting count for **queue**/**wait**. Dedicated
-queues are blocked unless their scheduleStrategy is Traverse (Smart counts as
-FIFO). Shared pools are FIFO; public (high priority) is blocked by waiting
-public jobs, idle (low) by waiting public or idle jobs.
+FIFO queues: a queue with jobs waiting for resources cannot start a new job
+when the waiting jobs together ask for more cards than the pool has free (the
+scheduler stops at the first job that does not fit). Such a candidate is
+"blocked": it is skipped for **start** and ranked by the cards it has waiting
+for **queue**/**wait**. A queue whose waiting jobs all fit will drain, so its
+waiting cards are simply subtracted from the free cards. Dedicated queues are
+blocked unless their scheduleStrategy is Traverse (Smart counts as FIFO).
+Shared pools are FIFO; public (high priority) is blocked by waiting public
+jobs, idle (low) by waiting public or idle jobs.
 """
 
 from dataclasses import dataclass, field
@@ -61,6 +63,7 @@ class Candidate:
     pool_key: tuple = ()              # (queue_id, model): shared by public/idle
     budget_key: tuple | None = None   # (projset_id, category) for public/idle
     waiting: int | None = None        # jobs queued ahead that block it; None = unknown
+    waiting_cards: int | None = None  # cards those jobs ask for; None = unknown
     blocked: bool = False             # FIFO with jobs waiting: cannot start now
 
     @property
@@ -85,6 +88,11 @@ class Assignment:
     def waiting(self) -> int:
         """Jobs waiting ahead of this one on the chosen queue (0 if unknown)."""
         return self.candidate.waiting or 0
+
+    @property
+    def waiting_cards(self) -> int:
+        """Cards the jobs waiting ahead are asking for (0 if unknown)."""
+        return self.candidate.waiting_cards or 0
 
 
 @dataclass
@@ -118,21 +126,24 @@ def _context_key(target: JobTarget) -> tuple:
     return (target.project_set_name, target.project_name)
 
 
-def _dedicated_waiting(api: PlatformAPI, queue: dict, cache: dict) -> int | None:
-    """Waiting jobs that block a dedicated queue (0 for Traverse queues)."""
+def _dedicated_waiting(api: PlatformAPI, queue: dict,
+                       cache: dict) -> tuple[int | None, int | None]:
+    """``(jobs, cards)`` waiting on a dedicated queue (0, 0 for Traverse queues)."""
     if not blocks_on_waiting(queue.get("scheduleStrategy")):
-        return 0
+        return 0, 0
     queue_id = queue.get("id") or queue.get("queueId")
     if not queue_id:
-        return None
+        return None, None
     if queue_id not in cache:
         try:
-            cache[queue_id] = api.queue_waiting_count(
+            jobs = api.queue_waiting_jobs(
                 queue_id, proj_id=queue.get("projId") or None,
                 projset_id=queue.get("projsetId") or None)
+            cache[queue_id] = (len(jobs),
+                               sum(int(j.get("totalAcceleratorCount") or 0) for j in jobs))
         except ApiError:
             # Unknown: fall back to free cards only rather than failing placement.
-            cache[queue_id] = None
+            cache[queue_id] = (None, None)
     return cache[queue_id]
 
 
@@ -152,6 +163,7 @@ def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]
     budgets: dict[tuple, int | None] = {}
     dedicated_waiting: dict = {}
     shared_waiting: dict[str, dict | None] = {}
+    shared_cards: dict[str, dict | None] = {}
     per_target = []
     for target, wanted_models in targets:
         key = _context_key(target)
@@ -178,12 +190,22 @@ def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]
                     budgets.setdefault(budget_key, None)
                 if (projset_id or "") not in shared_waiting:
                     try:
-                        shared_waiting[projset_id or ""] = api.shared_waiting_counts(
+                        counts = api.shared_waiting_counts(
                             proj_id=proj_id, projset_id=projset_id)
                     except ApiError:
                         # Unknown: fall back to free cards only.
-                        shared_waiting[projset_id or ""] = None
+                        counts = None
+                    shared_waiting[projset_id or ""] = counts
+                    if counts is None:
+                        shared_cards[projset_id or ""] = None
+                    else:
+                        try:
+                            shared_cards[projset_id or ""] = api.shared_waiting_cards(
+                                counts)
+                        except ApiError:
+                            shared_cards[projset_id or ""] = None
                 shared_counts = shared_waiting[projset_id or ""]
+                cards_ahead = shared_cards[projset_id or ""]
             rows = filter_queues(rows_cache[cache_key], target.project_set_name,
                                  target.project_name, target.region_name, target.zone_name)
             for row in rows:
@@ -193,10 +215,11 @@ def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]
                 resources = [r for r in PlatformAPI.queue_free_resources(queue) if r.get("model")]
                 if category in SHARED_CATEGORIES:
                     waiting = shared_waiting_ahead(shared_counts, category, queue_id)
+                    waiting_cards = shared_waiting_ahead(cards_ahead, category, queue_id)
                 elif any(r["model"].lower() in wanted_models for r in resources):
-                    waiting = _dedicated_waiting(api, queue, dedicated_waiting)
+                    waiting, waiting_cards = _dedicated_waiting(api, queue, dedicated_waiting)
                 else:
-                    waiting = None  # never chosen; skip the job/select call
+                    waiting = waiting_cards = None  # never chosen; skip the job/select call
                 for res in resources:
                     pool_key = (queue_id, res["model"])
                     free.setdefault(pool_key, max(res.get("free") or 0, 0))
@@ -204,13 +227,32 @@ def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]
                         category=category, queue=queue, model=res["model"],
                         total=res.get("total") or 0, pool_key=pool_key,
                         budget_key=budget_key, waiting=waiting,
-                        blocked=bool(waiting),
+                        waiting_cards=waiting_cards,
+                        blocked=_blocked(waiting, waiting_cards, free[pool_key]),
                     ))
         per_target.append(candidates)
     return per_target, free, budgets
 
 
 # --- planning (pure) ----------------------------------------------------------
+
+def _blocked(waiting: int | None, waiting_cards: int | None, free_cards: float) -> bool:
+    """Whether jobs already waiting keep this queue from starting a new job.
+
+    FIFO stops at the first job that does not fit, so a queue only unblocks on
+    its own once everything waiting can be scheduled — i.e. while the waiting
+    jobs ask for no more cards than are free. When the card sum is unknown the
+    job count alone decides, as before.
+    """
+    if not waiting:
+        return False
+    return waiting_cards is None or waiting_cards > free_cards
+
+
+def _available(cand: Candidate, free: dict) -> float:
+    """Free cards left on this pool after the jobs already waiting take theirs."""
+    return max(free.get(cand.pool_key, 0) - (cand.waiting_cards or 0), 0)
+
 
 def _options(request: _Request, free: dict):
     """Sorted (category_rank, choice_rank, candidate, model, count, cards) tuples.
@@ -228,7 +270,7 @@ def _options(request: _Request, free: dict):
                 if cand.total < cards:
                     continue  # can never run there
                 options.append((cat_rank, choice_rank, cand, cand.model, count, cards))
-    options.sort(key=lambda o: (o[0], o[1], -free.get(o[2].pool_key, 0), o[2].queue_name))
+    options.sort(key=lambda o: (o[0], o[1], -_available(o[2], free), o[2].queue_name))
     return options
 
 
@@ -267,7 +309,7 @@ def plan_placement(requests: list[_Request], free: dict, budgets: dict) -> Place
         for _, _, cand, model, count, cards in _options(request, free):
             if cand.blocked:
                 continue  # FIFO queue with jobs ahead: would not start now
-            if free.get(cand.pool_key, 0) >= cards and has_slot(cand):
+            if _available(cand, free) >= cards and has_slot(cand):
                 free[cand.pool_key] = free.get(cand.pool_key, 0) - cards
                 take_slot(cand)
                 chosen[request.job.name] = Assignment(request.job, cand, model, count,
@@ -281,8 +323,10 @@ def plan_placement(requests: list[_Request], free: dict, budgets: dict) -> Place
         dedicated = [o for o in options if o[2].category == DEDICATED]
 
         def queue_rank(o):
-            # Fewest jobs ahead first, then the most free cards.
-            return (o[2].waiting or 0, -free.get(o[2].pool_key, 0), o[2].queue_name)
+            # Fewest waiting cards first, then fewest jobs, then most free cards.
+            cand = o[2]
+            return (cand.waiting_cards or 0, cand.waiting or 0,
+                    -_available(cand, free), cand.queue_name)
 
         if dedicated:
             # Dedicated accepts queued submissions: pair preference, then the

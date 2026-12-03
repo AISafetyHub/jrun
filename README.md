@@ -92,7 +92,7 @@ environment variables: **[`docs/config-reference.md`](docs/config-reference.md)*
 | `jrun template [-f FILE]` | Print or write the annotated config template |
 | `jrun ownership [--tree] [--json]` | Approval items (审批事项) your account may charge public jobs to |
 | `jrun submit CONFIG` | Submit jobs; `--dry-run`, `-y`, `-o/--overwrite`, `-s STATUS`, `--only NAME`, `--json` |
-| `jrun queues [--category C] [--ids]` | Free cards and waiting jobs per queue, grouped by cluster |
+| `jrun queues [--category C] [--ids]` | Free cards, waiting jobs and the cards they need, per queue, grouped by cluster |
 | `jrun gpu-usage` | Per-job GPU utilization (needs an admin token) |
 | `jrun job status [SEARCH\|JOB\|ID]` | Tracked jobs; `-n N`, `-s STATUS`, `--json` |
 | `jrun job stop [...]` | Stop a job, a whole search, or all jobs in a status |

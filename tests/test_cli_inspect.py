@@ -147,7 +147,13 @@ class TestQueues:
 
 
 def _waiting_cell(output, queue_name):
-    """Last column (WAITING) of the row naming ``queue_name``."""
+    """WAITING column (second to last) of the row naming ``queue_name``."""
+    row = next(line for line in output.splitlines() if queue_name in line)
+    return row.split()[-2]
+
+
+def _wait_cards_cell(output, queue_name):
+    """WAIT_CARDS column (last) of the row naming ``queue_name``."""
     row = next(line for line in output.splitlines() if queue_name in line)
     return row.split()[-1]
 
@@ -165,26 +171,31 @@ class TestQueuesWaiting:
         mock_api.list_shared_queue_job_counts.return_value = []
         mock_api.shared_queue_limits.return_value = {}
         mock_api.shared_waiting_counts.return_value = {}
-        mock_api.queue_waiting_count.return_value = 0
+        mock_api.shared_waiting_cards.return_value = {}
+        mock_api.queue_waiting_jobs.return_value = []
         mock_api_cls.return_value = mock_api
         return mock_api
 
     @patch("jrun.commands.inspect.PlatformAPI")
     def test_fifo_dedicated_queue_shows_waiting_jobs(self, mock_api_cls, runner):
         api = self._api(mock_api_cls, dedicated=[{**SAMPLE_QUEUE, "scheduleStrategy": 0}])
-        api.queue_waiting_count.return_value = 3
+        api.queue_waiting_jobs.return_value = [
+            {"totalAcceleratorCount": 4}, {"totalAcceleratorCount": 4},
+            {"totalAcceleratorCount": 2}]
         result = runner.invoke(cli, ["queues", "--category", "dedicated"])
         assert result.exit_code == 0, result.output
-        assert "WAITING" in result.output
+        assert "WAITING" in result.output and "WAIT_CARDS" in result.output
         assert _waiting_cell(result.output, "jiuding_airs1_h100") == "3"
-        api.queue_waiting_count.assert_called_once_with("qid-1", proj_id="p1", projset_id="ps1")
+        assert _wait_cards_cell(result.output, "jiuding_airs1_h100") == "10"
+        api.queue_waiting_jobs.assert_called_once_with(
+            "qid-1", proj_id="p1", projset_id="ps1")
 
     @patch("jrun.commands.inspect.PlatformAPI")
     def test_traverse_queue_is_not_counted(self, mock_api_cls, runner):
         api = self._api(mock_api_cls, dedicated=[{**SAMPLE_QUEUE, "scheduleStrategy": 1}])
         result = runner.invoke(cli, ["queues", "--category", "dedicated"])
         assert _waiting_cell(result.output, "jiuding_airs1_h100") == "-"
-        api.queue_waiting_count.assert_not_called()
+        api.queue_waiting_jobs.assert_not_called()
 
     @patch("jrun.commands.inspect.PlatformAPI")
     def test_shared_pool_waiting_is_priority_aware(self, mock_api_cls, runner):
@@ -193,19 +204,27 @@ class TestQueuesWaiting:
         api = self._api(mock_api_cls, shared=[pool])
         api.shared_waiting_counts.return_value = {
             ("QUEUE_CATEGORY_PUBLIC", "s"): 2, ("QUEUE_CATEGORY_IDLE", "s"): 5}
+        api.shared_waiting_cards.return_value = {
+            ("QUEUE_CATEGORY_PUBLIC", "s"): 64, ("QUEUE_CATEGORY_IDLE", "s"): 8}
         public = runner.invoke(cli, ["queues", "--category", "public"])
         idle = runner.invoke(cli, ["queues", "--category", "idle"])
         assert _waiting_cell(public.output, "Public-Pool-A100") == "2"
         assert _waiting_cell(idle.output, "Public-Pool-A100") == "7"
+        # Idle jobs queue behind the public ones, so their cards are added too.
+        assert _wait_cards_cell(public.output, "Public-Pool-A100") == "64"
+        assert _wait_cards_cell(idle.output, "Public-Pool-A100") == "72"
+        api.shared_waiting_cards.assert_called_with(
+            api.shared_waiting_counts.return_value)
 
     @patch("jrun.commands.inspect.PlatformAPI")
     def test_waiting_errors_show_dash(self, mock_api_cls, runner):
         from jrun.errors import ApiError
         api = self._api(mock_api_cls, dedicated=[{**SAMPLE_QUEUE, "scheduleStrategy": 2}])
-        api.queue_waiting_count.side_effect = ApiError("job/select", 403, "forbidden")
+        api.queue_waiting_jobs.side_effect = ApiError("job/select", 403, "forbidden")
         result = runner.invoke(cli, ["queues", "--category", "dedicated"])
         assert result.exit_code == 0, result.output
         assert _waiting_cell(result.output, "jiuding_airs1_h100") == "-"
+        assert _wait_cards_cell(result.output, "jiuding_airs1_h100") == "-"
 
 
 class TestGpuUsage:
@@ -338,6 +357,7 @@ class TestQueuesJson:
             "queue": {"queueId": "shared-q"}, "runningCount": 2}]
         mock_api.shared_queue_limits.return_value = {"max_idle_jobs_per_projset": 5}
         mock_api.shared_waiting_counts.return_value = {}
+        mock_api.shared_waiting_cards.return_value = {}
         mock_api_cls.return_value = mock_api
 
         result = runner.invoke(cli, ["queues", "--category", "idle", "--projset-id", "ps-1",

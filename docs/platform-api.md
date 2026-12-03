@@ -67,6 +67,11 @@ Token 有效期默认 7200 秒（2 小时），过期需重新换取。
 作用域的，不传 projset 上下文会返回 403（`job/select` 已实测确认；
 `experiment/delete` 按抓包认证头推断同样需要）。
 
+`job/select` 的过滤行为按 `Airs-Projset-id` 头切换（2026-12-03 实测，manager
+账号）：带头时只返回该项目集的任务；**不带头时返回所有项目集**的任务。共享池的
+FIFO 是全平台的，所以 `PlatformAPI.shared_waiting_cards()` 读 Pending 任务行时故意
+不带 projset 上下文，才能和 `allProjsets: true` 的计数口径一致。
+
 ### 分页约定
 
 列表类接口统一使用：
@@ -1649,6 +1654,12 @@ Body（`projsetId` / `zoneId` 只在有值时发送）：
 `jobCount − runningCount − approvingCount` 把 Scheduling 也算进了排队，已改正。
 注意 `allProjsets: true` 统计的是全平台，含其他项目集的任务；平台网页的队列任务
 列表只显示本项目集，两者不一致是正常的。
+
+**排队任务要的卡数**（`PlatformAPI.shared_waiting_cards()`，`jrun queues` 的
+WAIT_CARDS 列）：本接口不返回卡数，所以对 `queueingCount > 0` 的池子再发一次
+`job/select`（`queueId` + `job_state: [0]`），把每行 `totalAcceleratorCount` 相加，
+并按行自己的 `queueCategory` 分到对应模式。`job/select` 的 body 里写 `queueCategory`
+不生效（2026-12-03 实测：PUBLIC 和 IDLE 返回同样的 total），只能拿到行之后自己分。
 共享资源池按 FIFO 处理，并按优先级区分（`api.shared_waiting_ahead()`）：公共任务
 （high）只排在等待中的公共任务之后，闲时任务（low）排在公共和闲时任务之后。`jrun queues` 只读取 `queue.queueId`
 和 `runningCount`；`PlatformAPI.shared_queue_budgets()`（auto 选队列和

@@ -446,6 +446,50 @@ class PlatformAPI(JiudingRest):
         except (TypeError, ValueError):
             return len(data.get("jobInfos") or [])
 
+    def queue_waiting_jobs(self, queue_id: str, proj_id: str | None = None,
+                           projset_id: str | None = None,
+                           page_size: int = 100) -> list[dict]:
+        """Pending jobs waiting in one queue, with their card requests.
+
+        job/select ignores a ``queueCategory`` filter (verified 2026-12-03), so
+        rows of every mode come back and the caller splits them.
+        """
+        def fetch(page: int) -> list[dict]:
+            body = {
+                "paging": {"page": page, "pageSize": page_size, "sort": "", "order": ""},
+                "queueId": queue_id,
+                "experimentType": 1,
+                "job_state": list(JobState.WAITING),
+            }
+            data = self.job_select(body, proj_id=proj_id, projset_id=projset_id)
+            return data.get("jobInfos") or []
+
+        return paginate(fetch, page_size=page_size)
+
+    def shared_waiting_cards(self, counts: dict | None = None) -> dict:
+        """Cards the waiting jobs on each shared pool are asking for.
+
+        ``{(category, queue_id): cards}``, summed from ``totalAcceleratorCount``
+        of each Pending job. ``counts`` is a ``shared_waiting_counts()`` result
+        the caller already has; pools with nothing waiting cost no request.
+
+        The rows are read **without** a projset context on purpose:
+        job/select filters by the ``Airs-Projset-id`` header, while the shared
+        pool's FIFO is global (that is what ``allProjsets`` counts).
+        """
+        if counts is None:
+            counts = self.shared_waiting_counts()
+        cards = {}
+        for (category, queue_id), waiting in counts.items():
+            if not waiting:
+                cards[(category, queue_id)] = 0
+                continue
+            cards[(category, queue_id)] = sum(
+                int(job.get("totalAcceleratorCount") or 0)
+                for job in self.queue_waiting_jobs(queue_id)
+                if (job.get("queueCategory") or "") == category)
+        return cards
+
     def shared_queue_limits(self, proj_id: str | None = None,
                             projset_id: str | None = None) -> dict:
         """Read shared-queue per-project-set limits from platform config."""

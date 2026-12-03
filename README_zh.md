@@ -89,7 +89,7 @@ job:
 | `jrun template [-f FILE]` | 输出或写入带注释的配置模板 |
 | `jrun ownership [--tree] [--json]` | 查看可挂在公共池任务上的审批事项 |
 | `jrun submit CONFIG` | 提交任务；`--dry-run`、`-y`、`-o/--overwrite`、`-s STATUS`、`--only NAME`、`--json` |
-| `jrun queues [--category C] [--ids]` | 按集群分组查看各队列的空闲卡数与排队任务数 |
+| `jrun queues [--category C] [--ids]` | 按集群分组查看各队列的空闲卡数、排队任务数及排队任务需要的卡数 |
 | `jrun gpu-usage` | 查看各任务的 GPU 利用率（需要管理员 token） |
 | `jrun job status [搜索名\|任务名\|ID]` | 查看已追踪任务；`-n N`、`-s STATUS`、`--json` |
 | `jrun job stop [...]` | 停止单个任务、整个搜索，或所有处于某状态的任务 |

@@ -637,6 +637,28 @@ class TestWaitingCounts:
             assert body["allProjsets"] is True
             assert body["queueCategory"] == "QUEUE_CATEGORY_" + category
 
+    def test_queue_waiting_jobs_reads_pending_rows(self):
+        api, opener = _authed({"jobInfos": [{"totalAcceleratorCount": 4},
+                                            {"totalAcceleratorCount": 8}]})
+        jobs = api.queue_waiting_jobs("q-1", projset_id="ps")
+        assert [j["totalAcceleratorCount"] for j in jobs] == [4, 8]
+        body = _body(opener.requests[0])
+        assert body["queueId"] == "q-1"
+        assert body["job_state"] == [0]
+
+    def test_shared_waiting_cards_sums_each_category(self):
+        api, opener = _authed({"jobInfos": [
+            {"queueCategory": "QUEUE_CATEGORY_PUBLIC", "totalAcceleratorCount": 32},
+            {"queueCategory": "QUEUE_CATEGORY_IDLE", "totalAcceleratorCount": 8},
+            {"queueCategory": "QUEUE_CATEGORY_PUBLIC", "totalAcceleratorCount": 16},
+        ]})
+        cards = api.shared_waiting_cards({("QUEUE_CATEGORY_PUBLIC", "a100"): 2,
+                                          ("QUEUE_CATEGORY_IDLE", "h100"): 0})
+        assert cards == {("QUEUE_CATEGORY_PUBLIC", "a100"): 48,
+                         ("QUEUE_CATEGORY_IDLE", "h100"): 0}
+        # The pool with nothing waiting costs no request.
+        assert len(opener.requests) == 1
+
     def test_shared_waiting_ahead_is_priority_aware(self):
         counts = {("QUEUE_CATEGORY_PUBLIC", "q"): 2, ("QUEUE_CATEGORY_IDLE", "q"): 5}
         assert shared_waiting_ahead(counts, "public", "q") == 2

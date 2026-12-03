@@ -129,7 +129,10 @@ def _echo_placement(echo, placement: Placement | None):
     for a in placement.assignments:
         location = a.candidate.location
         where = "/".join(x for x in (location.get("region_name"), location.get("zone_name")) if x)
-        ahead = f" ({a.waiting} waiting ahead)" if a.status != START and a.waiting else ""
+        ahead = ""
+        if a.status != START and a.waiting:
+            cards = f", {a.waiting_cards} cards" if a.waiting_cards else ""
+            ahead = f" ({a.waiting} waiting ahead{cards})"
         echo(
             f"  {a.job.name}: {queue_category_alias(a.candidate.category)} "
             f"{a.candidate.queue_name}{f' ({where})' if where else ''} "

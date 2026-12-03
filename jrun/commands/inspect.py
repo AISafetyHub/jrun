@@ -59,11 +59,12 @@ def queues(proj_id, projset_id, ids, category, as_json):
             except ApiError:
                 # Counts/limits are decorative; the queue list still prints.
                 pass
-        waiting = _waiting_counts(api, queue_list, wanted, proj_id, projset_id)
+        waiting, waiting_cards = _waiting_stats(api, queue_list, wanted, proj_id, projset_id)
     except ApiError as e:
         fail(e)
     if as_json:
-        echo_json({"queues": [_queue_json(q, shared_counts, shared_limits, waiting)
+        echo_json({"queues": [_queue_json(q, shared_counts, shared_limits,
+                                         waiting, waiting_cards)
                               for q in queue_list]})
         return
     if not queue_list:
@@ -82,7 +83,7 @@ def queues(proj_id, projset_id, ids, category, as_json):
             pad("CATEGORY", 12), pad("QUEUE", 40), pad("CLUSTER", 16),
             pad("ZONE", 12), pad("MODEL", 24), rpad("TOTAL", 6),
             rpad("USED", 6), rpad("FREE", 6), rpad("RUN/LIMIT", 10),
-            rpad("WAITING", 8),
+            rpad("WAITING", 8), rpad("WAIT_CARDS", 11),
         )))
         if ids:
             header += f"  {pad('QUEUE_ID', 38)} {pad('CLUSTER_ID', 38)} ZONE_ID"
@@ -112,6 +113,8 @@ def queues(proj_id, projset_id, ids, category, as_json):
                     rpad(r['used'], 6), rpad(r['free'], 6), rpad(run_limit, 10),
                     rpad(waiting.get((category_name, location.get("queue_id")), "-")
                          if i == 0 else "", 8),
+                    rpad(waiting_cards.get((category_name, location.get("queue_id")), "-")
+                         if i == 0 else "", 11),
                 )))
                 if ids and i == 0:
                     line += (f"  {pad(location['queue_id'], 38)} "
@@ -124,12 +127,14 @@ def _category_name(queue: dict, location: dict) -> str:
             or "dedicated").replace("QUEUE_CATEGORY_", "").lower()
 
 
-def _queue_json(queue: dict, shared_counts: dict, shared_limits: dict, waiting: dict) -> dict:
-    """One `queues --json` row: location, cards per model, RUN/LIMIT, WAITING."""
+def _queue_json(queue: dict, shared_counts: dict, shared_limits: dict, waiting: dict,
+                waiting_cards: dict) -> dict:
+    """One `queues --json` row: location, cards per model, RUN/LIMIT, waiting."""
     location = queue_location_info(queue)
     category = _category_name(queue, location)
     count_row = shared_counts.get((category, location.get("queue_id"))) or {}
     limit_key = "max_idle_jobs_per_projset" if category == "idle" else "max_jobs_per_projset"
+    key = (category, location.get("queue_id"))
     return {
         "category": category,
         "queue_name": queue.get("name", ""),
@@ -145,19 +150,22 @@ def _queue_json(queue: dict, shared_counts: dict, shared_limits: dict, waiting: 
         "resources": PlatformAPI.queue_free_resources(queue),
         "running": count_row.get("runningCount") if count_row else None,
         "limit": shared_limits.get(category, {}).get(limit_key) if category != "dedicated" else None,
-        "waiting": waiting.get((category, location.get("queue_id"))),
+        "waiting": waiting.get(key),
+        "waiting_cards": waiting_cards.get(key),
     }
 
 
-def _waiting_counts(api: PlatformAPI, queue_list: list[dict], wanted: set,
-                    proj_id: str | None, projset_id: str | None) -> dict:
-    """Jobs waiting ahead in each queue: ``{(category, queue_id): count}``.
+def _waiting_stats(api: PlatformAPI, queue_list: list[dict], wanted: set,
+                   proj_id: str | None, projset_id: str | None) -> tuple[dict, dict]:
+    """Jobs and cards waiting ahead in each queue.
 
+    Returns ``({(category, queue_id): count}, {(category, queue_id): cards})``.
     Dedicated queues are counted only when their schedule strategy lets
-    waiting jobs block new ones (not Traverse). Like RUN/LIMIT, the column is
-    decorative: a failed read leaves the queue at "-".
+    waiting jobs block new ones (not Traverse). Like RUN/LIMIT, both columns
+    are decorative: a failed read leaves the queue at "-".
     """
-    result: dict = {}
+    counts: dict = {}
+    cards: dict = {}
     for queue in queue_list:
         location = queue_location_info(queue)
         if location.get("queue_category") or not location.get("queue_id"):
@@ -165,26 +173,41 @@ def _waiting_counts(api: PlatformAPI, queue_list: list[dict], wanted: set,
         if not blocks_on_waiting(queue.get("scheduleStrategy")):
             continue
         try:
-            result[("dedicated", location["queue_id"])] = api.queue_waiting_count(
+            jobs = api.queue_waiting_jobs(
                 location["queue_id"], proj_id=queue.get("projId") or proj_id,
                 projset_id=queue.get("projsetId") or projset_id)
         except ApiError:
-            pass
+            continue
+        counts[("dedicated", location["queue_id"])] = len(jobs)
+        cards[("dedicated", location["queue_id"])] = _cards(jobs)
     shared = [c for c in ("public", "idle") if c in wanted]
     if shared:
         try:
-            counts = api.shared_waiting_counts(proj_id=proj_id, projset_id=projset_id)
+            shared_counts = api.shared_waiting_counts(proj_id=proj_id,
+                                                      projset_id=projset_id)
         except ApiError:
-            counts = None
-        if counts is not None:
+            shared_counts = None
+        if shared_counts is not None:
+            try:
+                shared_cards = api.shared_waiting_cards(shared_counts)
+            except ApiError:
+                shared_cards = {}
             for queue in queue_list:
                 location = queue_location_info(queue)
                 category = (location.get("queue_category") or "").replace(
                     "QUEUE_CATEGORY_", "").lower()
                 if category in shared:
-                    result[(category, location["queue_id"])] = shared_waiting_ahead(
-                        counts, category, location["queue_id"])
-    return result
+                    key = (category, location["queue_id"])
+                    counts[key] = shared_waiting_ahead(shared_counts, category,
+                                                       location["queue_id"])
+                    cards[key] = shared_waiting_ahead(shared_cards, category,
+                                                      location["queue_id"])
+    return counts, cards
+
+
+def _cards(jobs: list[dict]) -> int:
+    """Cards the given job rows are asking for."""
+    return sum(int(job.get("totalAcceleratorCount") or 0) for job in jobs)
 
 
 @click.command("gpu-usage")
