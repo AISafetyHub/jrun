@@ -19,8 +19,11 @@ class JobState:
     APPROVING = 9
     REJECTED = 10
 
-    # Waiting for resources in the queue (not yet holding any).
-    WAITING = (PENDING, SCHEDULING)
+    # Waiting for resources in the queue. Scheduling is *not* waiting: those
+    # jobs already count against the queue's quota, so they do not hold up a
+    # new job. shared-queue/job-count's queueingCount agrees (2026-12-03: it
+    # equals the Pending count on every shared pool and ignores Scheduling).
+    WAITING = (PENDING,)
 
     NAMES = {
         0: "Pending", 1: "Running", 2: "Succeed", 3: "Failed", 4: "Cancelled",

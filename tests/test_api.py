@@ -607,7 +607,7 @@ class TestWaitingCounts:
         assert request.full_url.endswith("/api/v1/job/select")
         body = _body(request)
         assert body["queueId"] == "q-1"
-        assert body["job_state"] == [0, 6]  # Pending, Scheduling
+        assert body["job_state"] == [0]  # Pending only; Scheduling holds quota
         assert body["experimentType"] == 1
         assert body["paging"]["pageSize"] == 1
         assert request.headers["Airs-projset-id"] == "ps"
@@ -618,18 +618,20 @@ class TestWaitingCounts:
 
     def test_shared_waiting_counts_all_projsets(self):
         api, opener = _authed(
-            {"items": [{"queue": {"queueId": "a100"}, "jobCount": 15, "queueingCount": 7,
-                        "approvingCount": 0, "runningCount": 8},
+            # Public A100 as measured 2026-12-03: 9 running, 1 Pending,
+            # 1 Scheduling -> only the Pending job waits.
+            {"items": [{"queue": {"queueId": "a100"}, "jobCount": 11, "queueingCount": 1,
+                        "approvingCount": 0, "runningCount": 9},
                        {"queue": {"queueId": "h100"}, "jobCount": 10, "queueingCount": 2,
                         "approvingCount": 4, "runningCount": 3}]},
-            # Idle: queueingCount misses jobs in Scheduling (measured).
-            {"items": [{"queue": {"id": "a100"}, "jobCount": 12, "queueingCount": 0,
-                        "runningCount": 3}]},
+            # Idle V100: 2 running + 1 Scheduling, nothing Pending -> 0 waiting.
+            {"items": [{"queue": {"id": "v100"}, "jobCount": 3, "queueingCount": 0,
+                        "runningCount": 2}]},
         )
         counts = api.shared_waiting_counts(projset_id="ps")
-        assert counts == {("QUEUE_CATEGORY_PUBLIC", "a100"): 7,
-                          ("QUEUE_CATEGORY_PUBLIC", "h100"): 3,
-                          ("QUEUE_CATEGORY_IDLE", "a100"): 9}
+        assert counts == {("QUEUE_CATEGORY_PUBLIC", "a100"): 1,
+                          ("QUEUE_CATEGORY_PUBLIC", "h100"): 2,
+                          ("QUEUE_CATEGORY_IDLE", "v100"): 0}
         for request, category in zip(opener.requests, ("PUBLIC", "IDLE")):
             body = _body(request)
             assert body["allProjsets"] is True

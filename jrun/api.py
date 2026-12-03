@@ -408,8 +408,9 @@ class PlatformAPI(JiudingRest):
         """Jobs waiting for resources on each shared pool, across all project sets.
 
         ``{(category, queue_id): waiting}`` for public and idle, where waiting =
-        jobCount - runningCount - approvingCount (``queueingCount`` misses idle
-        jobs in Scheduling; measured 2026-11-25).
+        ``queueingCount``: Pending jobs only. Scheduling jobs already count
+        against the quota and are not waiting (verified 2026-12-03 against
+        per-job job/select states on every shared pool).
         """
         result = {}
         for category in ("QUEUE_CATEGORY_PUBLIC", "QUEUE_CATEGORY_IDLE"):
@@ -422,14 +423,12 @@ class PlatformAPI(JiudingRest):
                 queue_id = queue.get("queueId") or queue.get("id")
                 if not queue_id:
                     continue
-                waiting = (int(row.get("jobCount") or 0) - int(row.get("runningCount") or 0)
-                           - int(row.get("approvingCount") or 0))
-                result[(category, queue_id)] = max(waiting, int(row.get("queueingCount") or 0), 0)
+                result[(category, queue_id)] = max(int(row.get("queueingCount") or 0), 0)
         return result
 
     def queue_waiting_count(self, queue_id: str, proj_id: str | None = None,
                             projset_id: str | None = None) -> int:
-        """Number of jobs waiting for resources (Pending/Scheduling) in one queue.
+        """Number of jobs waiting for resources (Pending) in one queue.
 
         Uses job/select filtered by queueId (projset-scoped); only the paging
         total is read.

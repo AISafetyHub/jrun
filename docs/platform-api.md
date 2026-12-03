@@ -1640,10 +1640,15 @@ Body（`projsetId` / `zoneId` 只在有值时发送）：
 作业数；`allProjsets: true` 时统计所有项目集（2026-11-25 实测可用）。
 
 **排队任务数**（`PlatformAPI.shared_waiting_counts()`，auto 选队列和 `jrun queues`
-的 WAITING 列）：每种模式各调用一次 `allProjsets: true`，排队数 =
-max(`jobCount` − `runningCount` − `approvingCount`, `queueingCount`)。实测
-`queueingCount` 不包含处于 Scheduling 的闲时任务（本项目集 5 个 Scheduling 闲时
-任务时 idle 的 `queueingCount` 为 0、`jobCount` 为 5），公共模式下两种算法一致。
+的 WAITING 列）：每种模式各调用一次 `allProjsets: true`，排队数 = `queueingCount`，
+即该模式下所有项目集处于 **Pending** 的任务数。Scheduling 不算排队：这类任务已经
+计入队列 quota，不会挡住新任务。2026-12-03 用 `job/select` 按 `queueId` 逐个核对
+全部共享池：`queueingCount` 与 Pending 数完全一致，Scheduling 一律不计入（例如
+`Public-Pool-Nvidia-A100` 公共模式 1 Pending + 1 Scheduling → `queueingCount` 1；
+闲时模式各池只有 Scheduling → 0）。此前（2026-11-25）用
+`jobCount − runningCount − approvingCount` 把 Scheduling 也算进了排队，已改正。
+注意 `allProjsets: true` 统计的是全平台，含其他项目集的任务；平台网页的队列任务
+列表只显示本项目集，两者不一致是正常的。
 共享资源池按 FIFO 处理，并按优先级区分（`api.shared_waiting_ahead()`）：公共任务
 （high）只排在等待中的公共任务之后，闲时任务（low）排在公共和闲时任务之后。`jrun queues` 只读取 `queue.queueId`
 和 `runningCount`；`PlatformAPI.shared_queue_budgets()`（auto 选队列和
@@ -1771,3 +1776,63 @@ jrun 写入的变量也会出现在任务环境中（实测）：config 的 `env
 直接使用的 token 不做过期处理。
 
 HTTP 实现注意：一律绕过环境代理（`ProxyHandler({})`），否则平台访问会失败。
+
+---
+
+## 附：平台枚举值
+
+jrun 侧的定义在 `jiuding/enums.py`（本节与它保持一致）：平台接口收发的是**枚举名**
+或这里的数字码，不会认识 jrun 自己的状态词。
+
+### 任务状态（`JobState`）
+
+`job/select` 的 `status` 是名称字符串；`job_state` 过滤条件、`states` 历史串里的
+`State`、`job-snapshots/select` 的 `state`/`stateName` 是数字码。jrun 用
+`JobState.NAMES` 把数字码转成名称，字符串只做首字母大写
+（`platform._normalize_status()`）。
+
+| 码值 | 名称 | 含义 | jrun 归类 |
+|---|---|---|---|
+| 0 | Pending | 已提交，等待调度分配资源 | 活跃；唯一计入排队数的状态 |
+| 1 | Running | 运行中 | 活跃 |
+| 2 | Succeed | 正常结束 | 终态 |
+| 3 | Failed | 失败结束 | 终态 |
+| 4 | Cancelled | 被取消（归档后） | 终态 |
+| 5 | Starting | 资源已分配，容器启动中 | 活跃 |
+| 6 | Scheduling | 已进入调度，资源已计入 quota | 活跃；不计入排队数 |
+| 7 | Stopped | 被停止 | 终态 |
+| 8 | Migrating | 迁移中（未实测；jrun 不特殊处理） | 不在活跃/终态集合内 |
+| 9 | Approving | 公共池任务等待审批 | 活跃 |
+| 10 | Rejected | 审批被拒（未实测；jrun 不特殊处理） | 不在活跃/终态集合内 |
+
+排队数指 `PlatformAPI.queue_waiting_count()`（`jrun queues` 的 WAITING 列、auto 选
+队列的 FIFO 判断）使用的 `JobState.WAITING = (Pending,)`。Scheduling 的任务已计入
+quota，不算排队（2026-12-03 核实，见 shared-queue/job-count 一节）。
+
+jrun 自己的状态词表在 `models.py`，与上表不是一一对应：
+
+- `ACTIVE_STATUSES`（= `STOPPABLE_STATUSES`，可停止）：`Submitted`、`Approving`、
+  `Running`、`Pending`、`Queued`、`Starting`、`Scheduling`。
+- `TERMINAL_STATUSES`：`Completed`、`Succeed`、`Failed`、`Stopped`、`Cancelled`。
+
+其中 `Submitted` 是 jrun 刚起任务、还没读到平台状态时写入追踪记录的过渡值；
+`Queued` 是 scheduler 本地挂起（`queued-<id>`）的 config，平台上并不存在；
+`Completed` 只是 jrun 终态集合里的兼容别名，`JobState` 没有这个码。`Migrating` 和
+`Rejected` 既不活跃也不算终态：`jrun job status` 原样显示，`jrun job remove` 不会
+主动停它们。
+
+### 调度策略（`ScheduleStrategy`）
+
+`queue/select` 每行带 `scheduleStrategy` 数字码，决定队列如何从排队任务里挑下一个。
+
+| 码值 | 名称 | 含义 |
+|---|---|---|
+| 0 | FIFO | 严格先进先出：队首任务配额不足时，后面的也不再尝试 |
+| 1 | Traverse | 遍历所有排队任务，配额不足的跳过、后面的继续 |
+| 2 | Smart | 高内部优先级的任务走 FIFO，其余走 Traverse |
+| 3 | SHARED | 共享队列（公共/闲时资源池），不在调度器注册，按 FIFO 处理 |
+
+jrun 只用它判断「队列里已有排队任务是否挡住新任务」（`enums.blocks_on_waiting()`）：
+只有 Traverse 放行；Smart 按 FIFO 算（排队的任务可能内部优先级更高）；缺失或未知值
+也按 FIFO。被挡住的专属队列不参与 auto 的 start，只在 queue/wait 阶段按等待数排序
+（`placement.py`）。
