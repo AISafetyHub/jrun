@@ -556,6 +556,16 @@ class TestRunConfig:
                              {"data": {"jobId": "nested-id"}})
         assert client.run_config("eid", "cfg") == "nested-id"
 
+    def test_run_failure_keeps_the_request_id(self):
+        client = client_with({"experimentSummaryInfos": [self._document()]},
+                             make_http_error(400, {"message": "quota exceeded"}))
+        with pytest.raises(PlatformError) as exc_info:
+            client.run_config("eid", "cfg")
+        sent = _opener(client).requests[1].headers["X-request-id"]
+        assert exc_info.value.request_id == sent
+        assert "quota exceeded" in str(exc_info.value)
+        assert f"[request-id: {sent}]" in str(exc_info.value)
+
     def test_falls_back_to_job_select(self):
         client = client_with(
             {"experimentSummaryInfos": [self._document()]},
@@ -803,6 +813,15 @@ class TestStopAndCancel:
         client = client_with(make_http_error(400, {"message": "job not found"}))
         with pytest.raises(PlatformError, match="job not found"):
             client.job_stop("j1")
+
+    def test_stop_failure_keeps_the_request_id(self):
+        client = client_with(make_http_error(400, {"message": "job not found"}))
+        with pytest.raises(PlatformError) as exc_info:
+            client.job_stop("j1")
+        sent = _opener(client).requests[0].headers["X-request-id"]
+        assert exc_info.value.request_id == sent
+        assert f"[request-id: {sent}]" in str(exc_info.value)
+        assert str(exc_info.value).count("request-id") == 1
 
     def test_archive_failure_raises_platform_error(self):
         client = client_with(make_http_error(400, {"message": "job is running"}))

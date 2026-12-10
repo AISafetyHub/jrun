@@ -105,3 +105,17 @@ class TestWhoami:
         result = runner.invoke(cli, ["whoami"])
         assert result.exit_code == 1
         assert "bad token" in result.output and "Traceback" not in result.output
+
+    @patch("jrun.commands.misc.PlatformAPI")
+    def test_timeout_prints_the_request_id_and_no_traceback(self, mock_api_cls, runner):
+        from jrun.errors import ApiError
+        mock_api_cls.return_value.whoami.side_effect = ApiError(
+            "/api/v1/users/token/userinfo",
+            message="timed out after 30s waiting for a response (elapsed 30.0s)",
+            method="GET", request_id="rid-1")
+        result = runner.invoke(cli, ["whoami"])
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)
+        assert "Traceback" not in result.output
+        assert "Error: GET /api/v1/users/token/userinfo failed: timed out" in result.output
+        assert "[request-id: rid-1]" in result.output

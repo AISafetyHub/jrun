@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 
@@ -896,6 +897,59 @@ class TestExperimentEndpoints:
         assert body["creatorId"] == body["experimentOwnerId"] == "u1"
         assert body["advanceConfigInfos"] == [config]
         assert body["header"]["context"]["projsetId"] == "ps-1"
+
+
+class TestJobActionTraceId:
+    """One id per call: the HTTP header and the gRPC envelope trace.id agree."""
+
+    DOCUMENT = {"experimentId": "e1", "experimentName": "exp", "creatorId": "u1",
+                "projId": "p1", "projsetId": "ps-1"}
+
+    def _id(self, opener):
+        request = opener.requests[0]
+        trace_id = _body(request)["header"]["trace"]["id"]
+        assert request.headers["X-request-id"] == trace_id
+        assert re.fullmatch(r"[0-9a-f]{32}", trace_id)
+        return trace_id
+
+    def test_cancel_job_header_matches_trace_id(self):
+        api, opener = _authed({})
+        api.cancel_job("j1", projset_id="ps-1")
+        self._id(opener)
+
+    def test_archive_job_header_matches_trace_id(self):
+        api, opener = _authed({})
+        api.archive_job("j1", projset_id="ps-1")
+        request = opener.requests[0]
+        assert request.full_url.endswith("/api/v1/job/archive")
+        self._id(opener)
+
+    def test_start_job_header_matches_trace_id(self):
+        api, opener = _authed({"jobId": "j1"})
+        api.start_job(self.DOCUMENT, {"configName": "c"}, projset_id="ps-1")
+        request = opener.requests[0]
+        assert request.full_url.endswith("/api/v1/job")
+        self._id(opener)
+
+    def test_action_ids_are_fresh_per_call(self):
+        api, opener = _authed({}, {})
+        api.cancel_job("j1", projset_id="ps-1")
+        first = self._id(opener)
+        api.cancel_job("j1", projset_id="ps-1")
+        second = _body(opener.requests[1])["header"]["trace"]["id"]
+        assert first != second
+
+    def test_action_accepts_a_caller_supplied_id(self):
+        api, opener = _authed({})
+        api.cancel_job("j1", projset_id="ps-1", request_id="rid-1")
+        request = opener.requests[0]
+        assert _body(request)["header"]["trace"]["id"] == "rid-1"
+        assert request.headers["X-request-id"] == "rid-1"
+
+    def test_job_action_body_requires_the_id(self):
+        api, _ = _authed()
+        with pytest.raises(TypeError):
+            api._job_action_body([], None, "ps-1")
 
     def test_job_info_uses_job_id_filter(self):
         api, opener = _authed({"jobInfos": [{"id": "j1", "status": "Running"}]})

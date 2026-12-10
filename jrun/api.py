@@ -13,7 +13,7 @@ from jrun.jiuding.enums import JobState
 from jrun.jiuding.rest import (  # noqa: F401  (re-exported for callers/tests)
     EXPERIMENT_DELETE_PATH, EXPERIMENT_PATH, JOB_CREATE_PATH, JOB_SELECT_PATH,
     QUEUE_SELECT_PATH, USERINFO_PATH,
-    JiudingRest, compute_signature, paginate, paging, save_auth,
+    JiudingRest, compute_signature, new_request_id, paginate, paging, save_auth,
 )
 from jrun.models import (SHARED_CATEGORIES, mount_entries_rest,
                          normalize_queue_category)
@@ -179,40 +179,51 @@ class PlatformAPI(JiudingRest):
         return rows[0] if rows else None
 
     def _job_action_body(self, job_ids: list[str], proj_id: str | None,
-                         projset_id: str | None) -> dict:
+                         projset_id: str | None, request_id: str) -> dict:
         """The gRPC-gateway envelope the job action endpoints expect.
 
         ``airsctl`` sends the token and project context inside the body
         (``header.context``/``header.token``) rather than in the HTTP
         headers; jrun sends both, which the gateway accepts.
+
+        ``request_id`` is required: the body is serialised before the HTTP
+        call is made, so the caller must generate the id and send the same
+        string as ``X-Request-Id`` (the gateway logs it with the call).
         """
         projset_id = projset_id or self._default_projset_id()
         return {
             "header": {
                 "context": {"projId": proj_id or "", "projsetId": projset_id or ""},
                 "token": self.token(),
-                "trace": {"id": str(uuid.uuid4())},
+                "trace": {"id": request_id},
             },
             "jobIds": [str(job_id) for job_id in job_ids],
         }
 
     def cancel_job(self, job_id: str, proj_id: str | None = None,
-                   projset_id: str | None = None) -> dict:
+                   projset_id: str | None = None,
+                   request_id: str | None = None) -> dict:
         """POST /job/cancel: stop a running (or pending/approving) job."""
+        request_id = request_id or new_request_id()
         return self.job_cancel(
-            self._job_action_body([job_id], proj_id, projset_id),
+            self._job_action_body([job_id], proj_id, projset_id, request_id),
+            request_id=request_id,
             proj_id=proj_id, projset_id=projset_id or self._default_projset_id())
 
     def archive_job(self, job_id: str, proj_id: str | None = None,
-                    projset_id: str | None = None) -> dict:
+                    projset_id: str | None = None,
+                    request_id: str | None = None) -> dict:
         """POST /job/archive: archive an already ended job."""
+        request_id = request_id or new_request_id()
         return self.job_archive(
-            self._job_action_body([job_id], proj_id, projset_id),
+            self._job_action_body([job_id], proj_id, projset_id, request_id),
+            request_id=request_id,
             proj_id=proj_id, projset_id=projset_id or self._default_projset_id())
 
     def start_job(self, document: dict, config: dict,
                   proj_id: str | None = None, projset_id: str | None = None,
-                  cluster_id: str | None = None, zone_id: str | None = None) -> dict:
+                  cluster_id: str | None = None, zone_id: str | None = None,
+                  request_id: str | None = None) -> dict:
         """POST /job: start one installed config as a job.
 
         The body is what ``airsctl job run`` sends: the experiment identity,
@@ -221,9 +232,10 @@ class PlatformAPI(JiudingRest):
         marker the platform treats the call as creating a new experiment and
         rejects it as a duplicate.
         """
+        request_id = request_id or new_request_id()
         creator_id = document.get("creatorId") or self._current_user(JOB_CREATE_PATH)[0]
         body = {
-            "header": self._job_action_body([], proj_id, projset_id)["header"],
+            "header": self._job_action_body([], proj_id, projset_id, request_id)["header"],
             "experimentId": document.get("experimentId"),
             "name": document.get("experimentName") or document.get("name") or "",
             "experimentType": document.get("experimentType", 1),
@@ -243,7 +255,7 @@ class PlatformAPI(JiudingRest):
             "advanceConfigInfos": [config],
         }
         return self.job_create(
-            body, proj_id=proj_id,
+            body, request_id=request_id, proj_id=proj_id,
             projset_id=projset_id or self._default_projset_id(),
             cluster_id=cluster_id, zone_id=zone_id)
 

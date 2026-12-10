@@ -10,15 +10,20 @@ caller submitted.
 No click here: errors are raised as ApiError for the command layer.
 """
 
+import http.client
 import json
+import socket
+import time
 import urllib.error
 import urllib.request
+import uuid
 
 from jrun.errors import ApiError
 
 PROTOCOL_VERSION = 1
 TOKEN_HEADER = "X-Jrun-Airs-Token"
 PROTOCOL_HEADER = "X-Jrun-Protocol"
+REQUEST_ID_HEADER = "X-Request-Id"
 
 WHOAMI_PATH = "/v1/whoami"
 SUBMIT_PATH = "/v1/submit"
@@ -42,25 +47,51 @@ class RemoteClient:
 
     def _post(self, path: str, body: dict | None = None,
               timeout: float = DEFAULT_TIMEOUT) -> dict:
+        """One service call: request id, a bounded timeout, no escaping
+        transport error (a read timeout is an ``ApiError``, not a traceback).
+        """
         url = self.url + path
+        request_id = uuid.uuid4().hex
         request = urllib.request.Request(url, data=json.dumps(body or {}).encode(),
                                          method="POST")
         request.add_header("Content-Type", "application/json")
         request.add_header(TOKEN_HEADER, self._token_provider())
         request.add_header(PROTOCOL_HEADER, str(PROTOCOL_VERSION))
+        request.add_header(REQUEST_ID_HEADER, request_id)
+        started = time.monotonic()
         try:
             with self._opener.open(request, timeout=timeout) as response:
-                text = response.read().decode()
-        except urllib.error.HTTPError as e:
-            raise ApiError(url, e.code, _error_message(e.read().decode(errors="replace"))) from e
-        except urllib.error.URLError as e:
-            raise ApiError(url, message=f"remote service unreachable: {e.reason}") from e
+                text = response.read().decode(errors="replace")
+        except urllib.error.HTTPError as e:  # most specific: subclass of URLError
+            raise ApiError(url, e.code, _error_message(_read_error_body(e)),
+                           method="POST", request_id=request_id) from e
+        except urllib.error.URLError as e:  # subclass of OSError
+            reason = e.reason
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                message = _timeout_message(timeout, time.monotonic() - started,
+                                           "while connecting")
+            else:
+                message = f"remote service unreachable: {reason}"
+            raise ApiError(url, message=message, method="POST",
+                           request_id=request_id) from e
+        except (TimeoutError, socket.timeout) as e:  # read timeout, before OSError
+            raise ApiError(url, message=_timeout_message(
+                timeout, time.monotonic() - started, "waiting for a response"),
+                method="POST", request_id=request_id) from e
+        except (OSError, http.client.HTTPException) as e:
+            raise ApiError(
+                url,
+                message=f"connection error while reading the response: "
+                        f"{e or type(e).__name__}",
+                method="POST", request_id=request_id) from e
         try:
             data = json.loads(text) if text.strip() else {}
         except json.JSONDecodeError as e:
-            raise ApiError(url, message=f"invalid JSON from remote service: {text[:200]}") from e
+            raise ApiError(url, message=f"invalid JSON from remote service: {text[:200]}",
+                           method="POST", request_id=request_id) from e
         if not isinstance(data, dict):
-            raise ApiError(url, message="remote service returned a non-object response")
+            raise ApiError(url, message="remote service returned a non-object response",
+                           method="POST", request_id=request_id)
         return data
 
     def whoami(self) -> dict:
@@ -123,6 +154,20 @@ class RemoteRegistry:
         if url not in self._clients:
             self._clients[url] = self._factory(url, self._token_for_request)
         return self._clients[url]
+
+
+def _timeout_message(timeout: float, elapsed: float, where: str) -> str:
+    return (f"remote service timed out after {timeout:g}s {where} "
+            f"(elapsed {elapsed:.1f}s); quote this request id to the service "
+            "operator")
+
+
+def _read_error_body(error: urllib.error.HTTPError) -> str:
+    """The error body, or "" if reading it fails (the read can time out)."""
+    try:
+        return error.read().decode(errors="replace")
+    except (OSError, http.client.HTTPException):
+        return ""
 
 
 def _error_message(body: str) -> str:

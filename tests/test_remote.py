@@ -1,12 +1,15 @@
 """Remote-service client (jrun.remote)."""
 
 import json
+import re
 
 import pytest
 
 from jrun.errors import ApiError
 from jrun.remote import (PROTOCOL_HEADER, TOKEN_HEADER, RemoteClient, RemoteRegistry)
-from tests.http_fakes import FakeOpener, make_http_error
+from tests.http_fakes import (FakeOpener, FakeReadErrorResponse,
+                              FakeReadTimeoutResponse, make_connect_timeout,
+                              make_http_error)
 
 
 def client(*responses):
@@ -55,6 +58,36 @@ class TestRemoteClient:
         import urllib.error
         c, _ = client(urllib.error.URLError("refused"))
         with pytest.raises(ApiError, match="unreachable"):
+            c.jobs()
+
+    def test_sends_a_fresh_request_id_per_call(self):
+        c, opener = client({"jobs": []}, {"jobs": []})
+        c.jobs()
+        c.jobs()
+        ids = [request.headers["X-request-id"] for request in opener.requests]
+        assert all(re.fullmatch(r"[0-9a-f]{32}", value) for value in ids)
+        assert ids[0] != ids[1]
+
+    def test_read_timeout_is_an_api_error_with_the_id(self):
+        c, opener = client(FakeReadTimeoutResponse())
+        with pytest.raises(ApiError) as exc_info:
+            c.jobs()
+        error = exc_info.value
+        sent = opener.requests[0].headers["X-request-id"]
+        text = str(error)
+        assert "remote service timed out after 300s waiting for a response" in text
+        assert "/v1/jobs/status" in text
+        assert f"[request-id: {sent}]" in text
+        assert error.request_id == sent
+
+    def test_connect_timeout_is_an_api_error(self):
+        c, _ = client(make_connect_timeout())
+        with pytest.raises(ApiError, match="while connecting"):
+            c.jobs()
+
+    def test_read_error_is_an_api_error(self):
+        c, _ = client(FakeReadErrorResponse())
+        with pytest.raises(ApiError, match="connection error while reading"):
             c.jobs()
 
     def test_non_object_response(self):

@@ -24,11 +24,14 @@ A token exchanged from AK/SK is re-exchanged shortly before its
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
+import socket
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -63,6 +66,13 @@ _SIGNATURE_ALGORITHM = "AIRS-HMAC-SHA256"
 TOKEN_REFRESH_MARGIN = 300
 DEFAULT_TOKEN_LIFETIME = 7200
 
+# Per socket operation (connect, then each read), not a total budget for one
+# call: a server that trickles bytes can still take longer. Overridable per
+# client (tests) or by environment (ops, see resolve_timeout).
+DEFAULT_TIMEOUT = 30.0
+TIMEOUT_ENV = "JRUN_HTTP_TIMEOUT"
+REQUEST_ID_HEADER = "X-Request-Id"
+
 
 def compute_signature(timestamp: str, sk: str) -> str:
     """Compute the AIRS-HMAC-SHA256 signature for the token exchange."""
@@ -86,6 +96,50 @@ def paging(page: int = 1, page_size: int = 100) -> dict:
     return {"order": "", "page": page, "pageSize": page_size, "sort": "", "total": 0}
 
 
+def new_request_id() -> str:
+    """A fresh id for one HTTP call: the header value and the gRPC trace id."""
+    return uuid.uuid4().hex
+
+
+def resolve_timeout(value: float | None = None) -> float:
+    """The effective per-socket-operation timeout in seconds.
+
+    An explicit value wins, then ``JRUN_HTTP_TIMEOUT``, then 30s. A malformed
+    or non-positive value raises ``ValueError`` rather than being ignored:
+    silently running with a timeout nobody asked for is worse.
+    """
+    if value is None:
+        raw = (os.environ.get(TIMEOUT_ENV) or "").strip()
+        if not raw:
+            return DEFAULT_TIMEOUT
+        source = TIMEOUT_ENV
+    else:
+        raw, source = str(value), "timeout"
+    try:
+        timeout = float(raw)
+    except ValueError:
+        timeout = 0.0
+    if timeout <= 0:
+        raise ValueError(
+            f"invalid {source} {raw!r}: expected a number of seconds > 0")
+    return timeout
+
+
+def _timeout_message(timeout: float, elapsed: float, phase: str = "reading") -> str:
+    where = "while connecting" if phase == "connecting" else "waiting for a response"
+    return (f"timed out after {timeout:g}s {where} (elapsed {elapsed:.1f}s); "
+            "quote this request id to platform ops")
+
+
+def _read_error_body(error: urllib.error.HTTPError) -> str:
+    """The error response body, or "" if it cannot be read (the read itself
+    can time out, and an exception raised inside an ``except`` block escapes)."""
+    try:
+        return error.read().decode(errors="replace")[:500]
+    except (OSError, http.client.HTTPException):
+        return ""
+
+
 def paginate(fetch, page_size: int = 100, max_pages: int = 20) -> list:
     """Call ``fetch(page)`` (returning a list) until a page comes back short."""
     items: list = []
@@ -102,7 +156,8 @@ class JiudingRest:
                  auth_file: Path | None = None, token_file: Path | None = None,
                  accesskey_dir: Path | None = None,
                  ak: str | None = None, sk: str | None = None,
-                 token: str | None = None, clock=time.monotonic):
+                 token: str | None = None, clock=time.monotonic,
+                 timeout: float | None = None):
         self._base = (
             base_url or os.environ.get("JRUN_API_BASE") or PLATFORM_API_BASE
         ).rstrip("/")
@@ -116,6 +171,11 @@ class JiudingRest:
         self._sk = sk
         self._given_token = token
         self._clock = clock
+        # None = resolve per request (JRUN_HTTP_TIMEOUT, else DEFAULT_TIMEOUT),
+        # so an environment change is picked up without rebuilding the client.
+        self._timeout = timeout
+        # The id of the most recent HTTP call, for ad-hoc tracing on success.
+        self.last_request_id: str | None = None
         self._token: str | None = None
         # Monotonic deadline after which an exchanged token is renewed;
         # None for tokens used as-is (no known lifetime).
@@ -188,24 +248,64 @@ class JiudingRest:
     # --- HTTP ---
 
     def _request(self, method: str, path: str, body: dict | None = None,
-                 headers: dict | None = None) -> dict:
+                 headers: dict | None = None, request_id: str | None = None,
+                 timeout: float | None = None) -> dict:
+        """One platform call, with a request id and no escaping transport error.
+
+        Every call carries ``X-Request-Id`` (generated here unless the caller
+        built a body that already embeds it, see ``PlatformAPI._job_action_body``)
+        and every transport failure becomes an ``ApiError`` naming the method,
+        the path, the effective timeout and that id.
+
+        ``request_id`` is applied after ``headers``, so a caller cannot make
+        the header disagree with the id it used elsewhere.
+        """
+        try:
+            effective = resolve_timeout(timeout if timeout is not None else self._timeout)
+        except ValueError as e:
+            raise ApiError(path, message=str(e), method=method) from e
+        request_id = request_id or new_request_id()
+        self.last_request_id = request_id
+
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(self._base + path, data=data, method=method)
         request.add_header("Content-Type", "application/json")
         for key, value in (headers or {}).items():
             request.add_header(key, value)
+        request.add_header(REQUEST_ID_HEADER, request_id)
+
+        started = self._clock()
         try:
-            with self._opener.open(request, timeout=30) as response:
-                text = response.read().decode()
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode(errors="replace")[:500]
-            raise ApiError(path, e.code, _extract_message(detail)) from e
-        except urllib.error.URLError as e:
-            raise ApiError(path, message=str(e.reason)) from e
+            with self._opener.open(request, timeout=effective) as response:
+                text = response.read().decode(errors="replace")
+        except urllib.error.HTTPError as e:  # most specific: subclass of URLError
+            detail = _read_error_body(e)
+            raise ApiError(path, e.code, _extract_message(detail),
+                           method=method, request_id=request_id) from e
+        except urllib.error.URLError as e:  # subclass of OSError
+            reason = e.reason
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                message = _timeout_message(effective, self._clock() - started,
+                                           phase="connecting")
+            else:
+                message = f"connection failed: {reason}"
+            raise ApiError(path, message=message, method=method,
+                           request_id=request_id) from e
+        except (TimeoutError, socket.timeout) as e:  # read timeout, before OSError
+            raise ApiError(path, message=_timeout_message(
+                effective, self._clock() - started),
+                method=method, request_id=request_id) from e
+        except (OSError, http.client.HTTPException) as e:
+            raise ApiError(
+                path,
+                message=f"connection error while reading the response: "
+                        f"{e or type(e).__name__}",
+                method=method, request_id=request_id) from e
         try:
             return json.loads(text) if text.strip() else {}
         except json.JSONDecodeError as e:
-            raise ApiError(path, message=f"invalid JSON response: {text[:200]}") from e
+            raise ApiError(path, message=f"invalid JSON response: {text[:200]}",
+                           method=method, request_id=request_id) from e
 
     def _context_headers(self, proj_id: str | None = None,
                          projset_id: str | None = None,
@@ -222,11 +322,15 @@ class JiudingRest:
             headers["AIRS-Zone-ID"] = zone_id
         return headers
 
-    def _post(self, path: str, body: dict, **context) -> dict:
-        return self._request("POST", path, body, self._context_headers(**context))
+    def _post(self, path: str, body: dict, request_id: str | None = None,
+              **context) -> dict:
+        return self._request("POST", path, body, self._context_headers(**context),
+                             request_id=request_id)
 
-    def _put(self, path: str, body: dict, **context) -> dict:
-        return self._request("PUT", path, body, self._context_headers(**context))
+    def _put(self, path: str, body: dict, request_id: str | None = None,
+             **context) -> dict:
+        return self._request("PUT", path, body, self._context_headers(**context),
+                             request_id=request_id)
 
     # --- endpoints (raw request/response) ---
 
@@ -243,21 +347,24 @@ class JiudingRest:
         """POST /queue/select: dedicated queues (projset-scoped)."""
         return self._post(QUEUE_SELECT_PATH, body, **context)
 
-    def job_create(self, body: dict, **context) -> dict:
+    def job_create(self, body: dict, request_id: str | None = None,
+                   **context) -> dict:
         """POST /job: start one installed config as a job."""
-        return self._post(JOB_CREATE_PATH, body, **context)
+        return self._post(JOB_CREATE_PATH, body, request_id=request_id, **context)
 
     def job_select(self, body: dict, **context) -> dict:
         """POST /job/select: jobs filtered by queue or experiment (projset-scoped)."""
         return self._post(JOB_SELECT_PATH, body, **context)
 
-    def job_cancel(self, body: dict, **context) -> dict:
+    def job_cancel(self, body: dict, request_id: str | None = None,
+                   **context) -> dict:
         """POST /job/cancel: stop running jobs (``jobIds`` list)."""
-        return self._post(JOB_CANCEL_PATH, body, **context)
+        return self._post(JOB_CANCEL_PATH, body, request_id=request_id, **context)
 
-    def job_archive(self, body: dict, **context) -> dict:
+    def job_archive(self, body: dict, request_id: str | None = None,
+                    **context) -> dict:
         """POST /job/archive: archive ended jobs (``jobIds`` list)."""
-        return self._post(JOB_ARCHIVE_PATH, body, **context)
+        return self._post(JOB_ARCHIVE_PATH, body, request_id=request_id, **context)
 
     def shared_queue_list(self, body: dict, **context) -> dict:
         """POST /shared-queue/list: public/idle shared pools."""

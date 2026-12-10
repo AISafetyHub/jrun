@@ -589,6 +589,26 @@ class TestSubmitJson:
         assert data["experiment"] == {"name": "test-exp", "id": "eid-123"}
         assert data["not_submitted"] == [] and data["errors"] == []
 
+    def test_json_errors_carry_the_request_id(self, runner, project_dir, tmp_path,
+                                              monkeypatch, platform):
+        monkeypatch.chdir(project_dir)
+        platform.run_config.side_effect = PlatformError(
+            "job run", 500, "boom", request_id="rid-7")
+        config = _write(tmp_path, EXP + """
+search:
+  name: batch
+  job_template:
+    name: trial-{x}
+    command: echo {x}
+  params:
+    - name: x
+      values: [one]
+""", name="search.yaml")
+        result = runner.invoke(cli, ["submit", config, "--json", "-y"])
+        data = json.loads(result.stdout)
+        assert data["jobs"] == []
+        assert data["errors"] and "rid-7" in data["errors"][0]
+
     def test_json_never_prompts(self, runner, project_dir, tmp_path, monkeypatch, platform):
         monkeypatch.chdir(project_dir)
         _set_tracker(project_dir, {"old": {"name": "test-job", "status": "Failed"}})

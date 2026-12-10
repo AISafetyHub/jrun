@@ -58,7 +58,9 @@ remote:
 ## 3. 协议
 
 所有请求：`POST <url>/v1/...`，JSON body，请求头
-`X-Jrun-Airs-Token: <调用者 token>`、`X-Jrun-Protocol: 1`。错误：HTTP 状态码 +
+`X-Jrun-Airs-Token: <调用者 token>`、`X-Jrun-Protocol: 1`、`X-Request-Id: <uuid4 hex>`
+（每笔请求一个，仅用于调用方排障：服务端目前忽略该头，报错信息里会回显这个 id）。
+错误：HTTP 状态码 +
 `{"error": "..."}`（400 请求格式错误、401 token 无效、403 鉴权/配置不允许、404 路径
 不存在、413 body 过大、500 jrun 执行失败）。`GET /healthz` → `{"ok": true}`（无需 token）。
 

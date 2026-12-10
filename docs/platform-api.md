@@ -62,6 +62,7 @@ Token 有效期默认 7200 秒（2 小时），过期需重新换取。
 | `AIRS-Projset-ID` | 项目集 ID |
 | `AIRS-Cluster-ID` | 集群 ID（部分接口需要） |
 | `AIRS-Zone-ID` | 可用区 ID（部分接口需要） |
+| `X-Request-Id` | jrun 为每笔 HTTP 调用生成的 `uuid4().hex`，仅用于排障（见下节）；平台忽略或记录均可 |
 
 注意：`queue/select`、`job/select`、`job-snapshots/select` 等接口是 projset
 作用域的，不传 projset 上下文会返回 403（`job/select` 已实测确认；
@@ -71,6 +72,26 @@ Token 有效期默认 7200 秒（2 小时），过期需重新换取。
 账号）：带头时只返回该项目集的任务；**不带头时返回所有项目集**的任务。共享池的
 FIFO 是全平台的，所以 `PlatformAPI.shared_waiting_cards()` 读 Pending 任务行时故意
 不带 projset 上下文，才能和 `allProjsets: true` 的计数口径一致。
+
+### 超时与请求追踪
+
+`JiudingRest` 的每一笔请求都带 `X-Request-Id`（32 位十六进制），超时或任何传输层
+失败时，报错信息会带上这个 id，可以直接交给平台运维去网关日志里查这一笔调用：
+
+```
+Error: POST /api/v1/job/cancel failed: timed out after 30s waiting for a response
+(elapsed 30.0s); quote this request id to platform ops [request-id: 6f1c0a9d...]
+```
+
+- **一次 HTTP 调用一个 id**：`job`（创建）、`job/cancel`、`job/archive` 的请求体
+  `header.trace.id` 与其他接口的 HTTP `X-Request-Id` 是同一个值（见 §14/§15）。
+  token 换发、`paginate` 分页、placement 的多队列 fan-out 都是各算一笔，所以一条
+  命令可能产生多个 id；报错里只有失败那一笔。
+- **超时时长**：默认 30 秒，可用环境变量 `JRUN_HTTP_TIMEOUT`（秒，正数）覆盖；
+  非数字或 `<= 0` 会直接报错而不是悄悄回落。它是单次 socket 操作（连接、每次读）
+  的上限，不是整笔调用的总预算。
+- **错误分类**：连接阶段超时、读响应阶段超时、连接被拒/域名解析失败、连接中途
+  断开是四种不同的文案，不会都退化成一句 `timed out`。
 
 ### 分页约定
 
@@ -1492,6 +1513,8 @@ Body：airsctl `job run` 实际发送的结构（token 与项目上下文也可�
 }
 ```
 
+`header.trace.id` 用本次请求的 `X-Request-Id`（同一个值），见「超时与请求追踪」。
+
 Response：
 
 ```JSON
@@ -1539,6 +1562,7 @@ Body（`jobIds` 为数组，token/上下文也可写在 `header` 里）：
 ```
 
 说明：对应 `airsctl job stop`，可停止运行中 / 排队中 / 审批中的 job。
+`header.trace.id` 用本次请求的 `X-Request-Id`（同一个值），见「超时与请求追踪」。
 
 ---
 

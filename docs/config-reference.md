@@ -310,3 +310,7 @@ jrun 会警告并要求确认。
 | 旧字段被拒绝 | `experiment.storage_info`（改用 `mounts`）、`resource_config.worker`（改用 `roles`）、`experiment_id` / `experiment_name`、`submission:`（改用 `run_options`） |
 | 列表字段被拒绝 | `accelerator_model` / `accelerator_count` / `queue_category` 写列表时必须 `queue_name: auto` |
 | `$VAR` 未定义 | 变量替换发生在本地，未定义即报错；要让远端展开用 `$$VAR` |
+| `... timed out after 30s ... [request-id: ...]` | 平台没在超时时间内响应。把末尾的 request id 交给平台运维，在网关日志里定位这一笔请求；需要放宽时设 `JRUN_HTTP_TIMEOUT=<秒>`（默认 30，只影响单次 socket 操作） |
+| `invalid JRUN_HTTP_TIMEOUT ...` | 该环境变量必须是正数秒（如 `60` / `2.5`），非数字或 `<= 0` 直接报错 |
+
+传输层失败（超时、连接被拒、连接中途断开）同样是这一行 `Error: ...`，文案会指明方法、路径、生效超时和花费时间。一次 HTTP 调用一个 request id，`paginate`、多队列查询这类会发多笔请求的操作各有一个；报错里只有失败那一笔的 id。

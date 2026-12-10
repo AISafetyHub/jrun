@@ -17,7 +17,7 @@ def _no_real_http(monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_ambient_jrun_env(monkeypatch):
     """Keep the developer's token/off-platform settings out of every test."""
-    for name in ("AIRS_TOKEN",):
+    for name in ("AIRS_TOKEN", "JRUN_HTTP_TIMEOUT"):
         monkeypatch.delenv(name, raising=False)
 
 
