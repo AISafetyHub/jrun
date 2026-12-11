@@ -129,8 +129,8 @@ run_options:
 `low`): leave it unset and jrun writes the required value. Not sure which item to charge? `jrun ownership`
 lists the IDs with their department/special/module/item path.
 
-Instead of pinning a queue, `resource_config.queue_name: auto` lets jrun pick one by free cards and remaining
-submit slots, then start, queue, or wait for a slot accordingly:
+Instead of pinning a queue, `resource_config.queue_name: auto` lets jrun pick one by free cards and the
+queue's own remaining submit slots, then start, queue, or wait for a slot accordingly:
 
 ```yaml
 resource_config:
@@ -140,7 +140,7 @@ resource_config:
   accelerator_count: [4, 8]           # paired by position
 ```
 
-Details (FIFO blocking, per-mode submit slots, deferred jobs): [`docs/config-reference.md`](docs/config-reference.md) §7.
+Details (FIFO blocking, per-queue submit slots, deferred jobs): [`docs/config-reference.md`](docs/config-reference.md) §7.
 
 ## Remote submission service
 

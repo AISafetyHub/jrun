@@ -1691,8 +1691,9 @@ FREE 不可信，jrun 落位时对 idle 候选不看空闲卡，只按排队卡�
 共享资源池按 FIFO 处理，并按优先级区分（`api.shared_waiting_ahead()`）：公共任务
 （high）只排在等待中的公共任务之后，闲时任务（low）排在公共和闲时任务之后。`jrun queues` 只读取 `queue.queueId`
 和 `runningCount`；`PlatformAPI.shared_queue_budgets()`（auto 选队列和
-scheduler）把所有行的 `runningCount + queueingCount` 相加，作为该模式已占用的
-提交名额。
+scheduler）对**每一行（即每个共享队列）分别**用 `runningCount + queueingCount`
+与该队列的上限相减，得到该队列的剩余提交名额。名额是队列级的，不在项目集内跨池
+相加：一个池子跑满不会占用另一个池子的名额。
 
 ```json
 {
@@ -1716,7 +1717,10 @@ Body：
 
 响应：`items[]`，每项为 `{configKey, configValue}`；`configValue` 可能是字符串，
 jrun 能转成整数时转成整数。public 模式的上限取 `max_jobs_per_projset`，idle
-模式取 `max_idle_jobs_per_projset`。
+模式取 `max_idle_jobs_per_projset`。这两个 key 名字里带 `projset`，但语义是
+**每个共享队列各自的**上限（同一个数字套用到该模式下的每个共享池），不是整个项目集
+的总作业数；`jrun queues` 的 RUN/LIMIT 列就是按这个口径显示的（行内 running 对该行
+的上限）。
 
 ```json
 {
@@ -1739,12 +1743,15 @@ category only accepts priority「high」/「low」”，2026-11-24 两者都已�
 就会被拒。
 
 `queue_name: auto` 的提交和 scheduler 会把两者合起来算剩余名额
-（`PlatformAPI.shared_queue_budgets()`）：剩余 = 上限 − Σ(`runningCount` +
-`queueingCount`)，按 public/idle 模式分别计算；没有配置上限时视为不限。
+（`PlatformAPI.shared_queue_budgets()`）：对每个共享队列分别算
+剩余 = 该队列上限 − (`runningCount` + `queueingCount`)，按 public/idle 模式分别
+计算；某个队列没有配置上限（或该模式没有上限）时该队列视为不限。返回值形如
+`{("QUEUE_CATEGORY_IDLE", "Public-Pool-NVIDIA-V100"): 3}`，落位和 scheduler 都只
+看作业所在队列的条目。
 auto 分配（`placement.py`）在此基础上，结合 queue/select 和 shared-queue/list
 返回的空闲卡数（`queue_free_resources`）为每个任务选择队列；public 和 idle 是
-同一个物理池，空卡只计算一次。scheduler 每轮轮询前读取一次剩余名额，名额为 0
-时不启动该模式的等待任务；读取失败时直接尝试 `job run`。
+同一个物理池，空卡只计算一次。scheduler 每轮轮询前读取一次剩余名额，作业所在队列
+名额为 0 时不启动该任务；读取失败时直接尝试 `job run`。
 
 ---
 
@@ -1793,7 +1800,7 @@ jrun 写入的变量也会出现在任务环境中（实测）：config 的 `env
 | `POST /queue/select` | `queue_select` | `list_queues` / `list_category_queues` / `find_queue` / `queue_free_resources`；`placement.py` `collect_candidates` | `jrun queues`、队列名→ID 解析、空闲配额、调度策略、auto 选队列的专属候选 |
 | `POST /shared-queue/list` | `shared_queue_list` | `list_shared_queues` / `list_category_queues`；`placement.py` `collect_candidates` | 公共/闲时资源池与卡型、配额、集群/可用区、auto 选队列的共享候选；远程服务以调用者 token（idle 视角）检查资源池可见性 |
 | `POST /shared-queue/job-count` | `shared_queue_job_count` | `list_shared_queue_job_counts` / `shared_queue_budgets` / `shared_waiting_counts` | 本项目集运行/排队数（RUN 列、剩余提交名额）；所有项目集的排队数（WAITING 列、auto 避开 FIFO 排队） |
-| `POST /shared-queue/config` | `shared_queue_config` | `shared_queue_limits` / `shared_queue_budgets` | 公共/闲时项目集上限；剩余提交名额 |
+| `POST /shared-queue/config` | `shared_queue_config` | `shared_queue_limits` / `shared_queue_budgets` | 公共/闲时每个共享队列的上限；剩余提交名额 |
 | `POST /job/cancel` | `job_cancel` | `cancel_job` | `PlatformClient.job_stop()`（`jrun job stop`、覆盖前停止旧 job） |
 | `POST /job/archive` | `job_archive` | `archive_job` | `PlatformClient.job_cancel()`（`jrun job remove` 归档已结束的 job） |
 | `POST /job/select` | `job_select` | `experiment_jobs` / `experiment_jobs_all`（按实验）；`queue_waiting_count`（按队列）；`job_info`（按 `jobId`）；`find_started_job` | `jrun experiment jobs`；`job status` 状态刷新；专属队列排队数（WAITING 列、auto 避开 FIFO 排队） |

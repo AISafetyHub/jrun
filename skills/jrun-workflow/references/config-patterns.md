@@ -268,8 +268,9 @@ Placement rules (computed at submit time for the jobs being submitted):
 1. A job **starts now** on the first candidate, ordered by category preference,
    then pair preference, then most free cards, that has enough free cards
    (`accelerator_count` x total role replicas), no jobs waiting ahead of it,
-   and, for public/idle, a remaining per-project-set submit slot (limit minus
-   running and queueing jobs).
+   and, for public/idle, a remaining submit slot on that queue (its own
+   limit minus its running and queueing jobs; limits are not summed across
+   pools).
 2. A job that fits nowhere is **queued on the platform**: on a dedicated queue
    if `dedicated` is listed, otherwise on a public/idle queue that still has a
    submit slot; the queue with the fewest jobs waiting ahead wins.
@@ -286,7 +287,7 @@ unreadable count falls back to free cards only. See the WAITING column of
 `jrun queues`; the placement preview prints `N waiting ahead`.
 
 Public and idle list the same physical pools: free cards are counted once,
-submit slots per mode. Model names match exactly (case-insensitive). Location
+submit slots per queue and mode. Model names match exactly (case-insensitive). Location
 names filter the candidate queues. Roles of an auto job must not override
 `accelerator_model`/`accelerator_count`. `--dry-run` prints the placement table
 using read-only platform queries; the real submit recomputes it.

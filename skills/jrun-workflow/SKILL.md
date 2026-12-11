@@ -280,9 +280,9 @@ then run the same submit command without silently changing it.
 
 For `queue_name: auto`, report the placement jrun printed during the real
 submit (queue and model x count per job), not the dry-run snapshot. If a single
-`job:` is refused because no public/idle submit slot is left, offer the user
-two options: add `dedicated` to `queue_category`, or resubmit after a running
-job finishes. Do not change the categories on your own.
+`job:` is refused because its shared queue has no public/idle submit slot
+left, offer the user two options: add `dedicated` to `queue_category`, or
+resubmit after a job on that queue finishes. Do not change the categories on your own.
 
 After execution, report submitted, skipped, and failed counts; job IDs or
 names; experiment identity; scheduler PID/log path if any; and the next
@@ -347,9 +347,9 @@ asks about an experiment's full job list rather than tracked submissions.
 on the platform — always confirm with the user first, warn that this is
 platform-side archive semantics, and never add `-y` automatically.
 
-Jobs waiting for a public/idle submit slot appear as `Queued` in
-`jrun job status`; the scheduler starts them when a slot frees up. Their
-queue was fixed at submit time and is not re-placed later.
+Jobs waiting for a submit slot on their queue appear as `Queued` in
+`jrun job status`; the scheduler starts them when that queue frees a slot.
+Their queue was fixed at submit time and is not re-placed later.
 
 Do not manually edit `.jrun/jobs.json` for a normal lifecycle operation.
 
@@ -432,8 +432,9 @@ operators. Prefer environment entries over credentials embedded in commands.
   filters.
 - **Accelerator lists differ in length / lists require `queue_name: auto`**:
   fix the config as the error says.
-- **No public/idle submit slot left** (single auto job): see RUN/LIMIT in
-  `jrun queues`; offer adding `dedicated` or waiting, as in section 5.
+- **No public/idle submit slot left** (single auto job): the error names the
+  queue; compare its RUN/LIMIT in `jrun queues` (the limit is per queue, not a
+  project-set total), and offer adding `dedicated` or waiting, as in section 5.
 - **Old job could not be stopped on overwrite**: check it with
   `jrun job status <name>`, stop it explicitly, then resubmit.
 - **Remote service errors**: HTTP 401 means the user's own credentials are

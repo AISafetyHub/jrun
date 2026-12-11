@@ -341,7 +341,10 @@ search:
 
 def _auto_api():
     return FakeAPI(shared=[shared_row("A", A100, 8, 0), shared_row("V", V100, 8, 0)],
-                   budgets={"QUEUE_CATEGORY_PUBLIC": 2, "QUEUE_CATEGORY_IDLE": 0})
+                   budgets={("QUEUE_CATEGORY_PUBLIC", "A"): 1,
+                            ("QUEUE_CATEGORY_PUBLIC", "V"): 1,
+                            ("QUEUE_CATEGORY_IDLE", "A"): 0,
+                            ("QUEUE_CATEGORY_IDLE", "V"): 0})
 
 
 class TestAutoPlacement:
@@ -401,6 +404,28 @@ class TestAutoPlacement:
             ("auto-b", "A"), ("auto-c", "V")]
         assert installed[1].envs["JRUN_ACCELERATOR_MODEL"] == V100
 
+    def test_full_pool_does_not_block_another_card_type(self, runner, project_dir, tmp_path,
+                                                        monkeypatch):
+        monkeypatch.chdir(project_dir)
+        api = FakeAPI(shared=[shared_row("A", A100, 8, 0), shared_row("V", V100, 16, 0)],
+                      budgets={("QUEUE_CATEGORY_IDLE", "A"): 0,
+                               ("QUEUE_CATEGORY_IDLE", "V"): 5})
+        config = EXP + """
+job:
+  name: solo
+  command: c
+  resource_config:
+    queue_name: auto
+    queue_category: idle
+    accelerator_model: [NVIDIA_A100-SXM4-40GB, NVIDIA_V100-PCIE-32GB]
+    accelerator_count: [1, 1]
+"""
+        with patch("jrun.commands.submit.PlatformAPI", return_value=api):
+            result = runner.invoke(cli, ["submit", _write(tmp_path, config), "--dry-run"])
+        assert result.exit_code == 0, result.output
+        assert "Auto placement: 1 start now, 0 queued, 0 wait" in result.output
+        assert f"idle V (北京-大兴/可用区A) {V100} x1 - free cards, starts now" in result.output
+
     def test_single_job_without_slot_fails_cleanly(self, runner, project_dir, tmp_path,
                                                    monkeypatch, platform):
         monkeypatch.chdir(project_dir)
@@ -418,6 +443,7 @@ job:
             result = runner.invoke(cli, ["submit", _write(tmp_path, config)])
         assert result.exit_code == 1
         assert "no public/idle submit slot" in result.output
+        assert "on 'A'" in result.output
         platform.modify_configs.assert_not_called()
 
 

@@ -246,8 +246,10 @@ class TestSchedulerSlots:
             experiment_id="eid-1")
         api = api_cls.return_value
         api.resolve_project_context.return_value = (None, "ps-1")
-        api.shared_queue_budgets.return_value = {"QUEUE_CATEGORY_PUBLIC": 1,
-                                                 "QUEUE_CATEGORY_IDLE": 0}
+        api.shared_queue_budgets.return_value = {
+            ("QUEUE_CATEGORY_PUBLIC", "Public-Pool"): 1,
+            ("QUEUE_CATEGORY_IDLE", "Public-Pool"): 0,
+        }
         scheduler = self._scheduler(project)
         scheduler.platform.run_config.side_effect = ["id-p1", "id-d1"]
         mock_sleep.side_effect = [None, None, KeyboardInterrupt]  # one poll
@@ -259,6 +261,31 @@ class TestSchedulerSlots:
         statuses = {info["name"]: info["status"]
                     for info in project.load_tracker()["jobs"].values()}
         assert statuses["p2"] == "Queued" and statuses["i1"] == "Queued"
+
+    @patch("jrun.scheduler.PlatformAPI")
+    @patch("jrun.scheduler.time.sleep")
+    def test_slots_are_per_queue(self, mock_sleep, api_cls, tmp_path):
+        # A queued job on a full pool must not wait because another pool in the
+        # same project set has slots.
+        project = Project.init(directory=tmp_path)
+        busy = Job(name="busy", resource_config=ResourceConfig(
+            queue_name="Busy-Pool", queue_category="idle", project_set_name="ps"))
+        free = Job(name="free", resource_config=ResourceConfig(
+            queue_name="Free-Pool", queue_category="idle", project_set_name="ps"))
+        project.record_pending_jobs("search", "c.yaml", [busy, free], experiment_id="eid-1")
+        api = api_cls.return_value
+        api.resolve_project_context.return_value = (None, "ps-1")
+        api.shared_queue_budgets.return_value = {
+            ("QUEUE_CATEGORY_IDLE", "Busy-Pool"): 0,
+            ("QUEUE_CATEGORY_IDLE", "Free-Pool"): 1,
+        }
+        scheduler = self._scheduler(project)
+        scheduler.platform.get_job_info.return_value = {"status": "Running"}
+        scheduler.platform.run_config.return_value = "id-free"
+        mock_sleep.side_effect = [None, KeyboardInterrupt]
+        with pytest.raises(KeyboardInterrupt):
+            scheduler.run_loop()
+        assert [c.args[1] for c in scheduler.platform.run_config.call_args_list] == ["free"]
 
     @patch("jrun.scheduler.PlatformAPI")
     @patch("jrun.scheduler.time.sleep")

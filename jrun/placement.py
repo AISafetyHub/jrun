@@ -2,10 +2,10 @@
 
 An auto job lists acceptable (accelerator_model, accelerator_count) pairs and
 queue categories, both in preference order. At submit time jrun reads every
-candidate queue's free cards and the project set's public/idle submit budget,
-then turns each auto job into an ordinary concrete job (queue, category,
-model, count, location). Everything downstream (queue resolution, experiment
-creation, modify/run, the scheduler) only ever sees concrete jobs.
+candidate queue's free cards and each shared queue's own public/idle submit
+slot budget, then turns each auto job into an ordinary concrete job (queue,
+category, model, count, location). Everything downstream (queue resolution,
+experiment creation, modify/run, the scheduler) only ever sees concrete jobs.
 
 Placement order:
 
@@ -19,7 +19,7 @@ Placement order:
    later by the scheduler once a public/idle slot frees up.
 
 Public and idle list the same physical pools, so free cards are tracked per
-pool (queue ID + model) while submit budgets are tracked per mode.
+pool (queue ID + model) while submit slots are budgeted per shared queue.
 
 FIFO queues: a queue with jobs waiting for resources cannot start a new job
 when the waiting jobs together ask for more cards than the pool has free (the
@@ -61,7 +61,7 @@ class Candidate:
     model: str = ""
     total: float = 0
     pool_key: tuple = ()              # (queue_id, model): shared by public/idle
-    budget_key: tuple | None = None   # (projset_id, category) for public/idle
+    budget_key: tuple | None = None   # (projset_id, category, queue) for public/idle
     waiting: int | None = None        # jobs queued ahead that block it; None = unknown
     waiting_cards: int | None = None  # cards those jobs ask for; None = unknown
     blocked: bool = False             # FIFO with jobs waiting: cannot start now
@@ -148,12 +148,14 @@ def _dedicated_waiting(api: PlatformAPI, queue: dict,
 
 
 def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]]]):
-    """Query queues and budgets once per (project context, category).
+    """Query queues and budgets once per project context.
 
     ``targets`` pairs each job's target with the lower-cased accelerator
     models it accepts. Returns ``(candidates_per_target, free, budgets)``: a list of candidates
     for each target (location-filtered), free cards per pool_key, and remaining
-    submit slots per budget_key (None = unlimited). Waiting counts are read
+    submit slots per shared queue, keyed by (projset_id, category, queue name)
+    (None = unlimited). A shared queue's limit is its own, so one busy pool
+    never takes slots away from another. Waiting counts are read
     once per dedicated queue whose model the job can use, and once per
     project set for the shared pools.
     """
@@ -161,6 +163,7 @@ def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]
     rows_cache: dict[tuple, list[dict]] = {}
     free: dict[tuple, float] = {}
     budgets: dict[tuple, int | None] = {}
+    budget_contexts: set[str] = set()
     dedicated_waiting: dict = {}
     shared_waiting: dict[str, dict | None] = {}
     shared_cards: dict[str, dict | None] = {}
@@ -182,12 +185,12 @@ def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]
             budget_key = None
             shared_counts = None
             if category in SHARED_CATEGORIES:
-                budget_key = (projset_id or "", category)
-                if budget_key not in budgets:
+                scope = projset_id or ""
+                if scope not in budget_contexts:
                     remaining = api.shared_queue_budgets(proj_id=proj_id, projset_id=projset_id)
-                    for cat, value in remaining.items():
-                        budgets[(projset_id or "", cat)] = value
-                    budgets.setdefault(budget_key, None)
+                    for (cat, queue_name), value in remaining.items():
+                        budgets[(scope, cat, queue_name)] = value
+                    budget_contexts.add(scope)
                 if (projset_id or "") not in shared_waiting:
                     try:
                         counts = api.shared_waiting_counts(
@@ -223,6 +226,10 @@ def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]
                 for res in resources:
                     pool_key = (queue_id, res["model"])
                     free.setdefault(pool_key, max(res.get("free") or 0, 0))
+                    budget_key = None
+                    if category in SHARED_CATEGORIES:
+                        budget_key = (projset_id or "", category, queue.get("name"))
+                        budgets.setdefault(budget_key, None)
                     candidates.append(Candidate(
                         category=category, queue=queue, model=res["model"],
                         total=res.get("total") or 0, pool_key=pool_key,

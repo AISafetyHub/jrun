@@ -504,7 +504,11 @@ class PlatformAPI(JiudingRest):
 
     def shared_queue_limits(self, proj_id: str | None = None,
                             projset_id: str | None = None) -> dict:
-        """Read shared-queue per-project-set limits from platform config."""
+        """Read the shared-queue limits from platform config.
+
+        ``max_jobs_per_projset`` / ``max_idle_jobs_per_projset`` apply to each
+        shared queue in that mode, not to a project-set total.
+        """
         if projset_id is None:
             projset_id = self._default_projset_id()
         data = self.shared_queue_config({
@@ -536,10 +540,14 @@ class PlatformAPI(JiudingRest):
 
     def shared_queue_budgets(self, proj_id: str | None = None,
                              projset_id: str | None = None) -> dict:
-        """Remaining public/idle submit slots for a project set.
+        """Remaining public/idle submit slots per shared queue.
 
-        ``{category: remaining}`` where remaining = per-projset limit minus the
-        running + queueing jobs in that mode; None when no limit is configured.
+        ``{(category, queue_name): remaining}`` where remaining = the queue's
+        configured limit minus the jobs running or queued on *that queue*; a
+        queue absent from the dict has no limit (treated as unlimited). The
+        limit is a per-queue config (``max_jobs_per_projset`` /
+        ``max_idle_jobs_per_projset``), not a project-set total, so a busy
+        pool does not consume another pool's slots.
         """
         limits = self.shared_queue_limits(proj_id=proj_id, projset_id=projset_id)
         budgets = {}
@@ -547,14 +555,16 @@ class PlatformAPI(JiudingRest):
                                     ("QUEUE_CATEGORY_IDLE", "max_idle_jobs_per_projset")):
             limit = limits.get(limit_key)
             if not isinstance(limit, int):
-                budgets[category] = None
                 continue
             rows = self.list_shared_queue_job_counts(
                 proj_id=proj_id, projset_id=projset_id, queue_category=category,
             )
-            used = sum(int(row.get("runningCount") or 0) + int(row.get("queueingCount") or 0)
-                       for row in rows)
-            budgets[category] = max(limit - used, 0)
+            for row in rows:
+                name = (row.get("queue") or {}).get("name") or row.get("queueName")
+                if not name:
+                    continue
+                used = sum(int(row.get(key) or 0) for key in ("runningCount", "queueingCount"))
+                budgets[(category, name)] = max(limit - used, 0)
         return budgets
 
     def find_queue(self, queue_name: str, proj_id: str | None = None,

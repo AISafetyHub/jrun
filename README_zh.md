@@ -125,8 +125,8 @@ run_options:
 **不要自己写**，jrun 会自动填上要求的取值。不确定挂在哪个事项下？用 `jrun ownership` 查看可选项及其
 部门/专项/模块/事项路径。
 
-不想固定某个队列时，写 `resource_config.queue_name: auto`，jrun 会按空闲卡数和剩余提交名额挑队列，
-并相应决定「立即启动 / 平台排队 / 等名额」：
+不想固定某个队列时，写 `resource_config.queue_name: auto`，jrun 会按空闲卡数和该队列自己的剩余提交名额
+挑队列，并相应决定「立即启动 / 平台排队 / 等名额」：
 
 ```yaml
 resource_config:
@@ -136,7 +136,7 @@ resource_config:
   accelerator_count: [4, 8]           # 按位置配对
 ```
 
-细节（FIFO 阻塞、按模式的提交名额、deferred 任务）见 [`docs/config-reference.md`](docs/config-reference.md) 第 7 节。
+细节（FIFO 阻塞、按队列的提交名额、deferred 任务）见 [`docs/config-reference.md`](docs/config-reference.md) 第 7 节。
 
 ## 远程提交服务
 

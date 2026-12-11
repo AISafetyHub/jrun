@@ -580,10 +580,14 @@ def submit_single(project: Project, platform: PlatformClient,
     choose: (job, old_id, old_status) -> bool — interactive overwrite decision.
     """
     if job.name in resolved.deferred:
+        queue = ""
+        for assignment in (resolved.placement.assignments if resolved.placement else []):
+            if assignment.job.name == job.name:
+                queue = f" on '{assignment.candidate.queue_name}'"
         raise ConfigError(
-            f"job '{job.name}': no public/idle submit slot left for this project "
-            "set (see RUN/LIMIT in 'jrun queues'); add dedicated to "
-            "queue_category or submit again when a job finishes."
+            f"job '{job.name}': no public/idle submit slot left{queue} "
+            "(see RUN/LIMIT in 'jrun queues'); pick another accelerator_model "
+            "or add dedicated to queue_category."
         )
     proceed, existing = decide_single(project, platform, job, overwrite=overwrite,
                                       status_filter=status_filter, confirm=confirm,

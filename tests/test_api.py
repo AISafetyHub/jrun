@@ -710,18 +710,37 @@ class TestPlacementHelpers:
         api, opener = _authed(
             {"items": [{"configKey": "max_jobs_per_projset", "configValue": "4"},
                        {"configKey": "max_idle_jobs_per_projset", "configValue": "5"}]},
-            {"items": [{"runningCount": 2, "queueingCount": 1}, {"runningCount": 0}]},
-            {"items": [{"runningCount": 7}]},
+            {"items": [{"queue": {"queueId": "q1", "name": "P1"},
+                        "runningCount": 2, "queueingCount": 1},
+                       {"queue": {"queueId": "q2", "name": "P2"},
+                        "runningCount": 0}]},
+            {"items": [{"queue": {"queueId": "q3", "name": "I1"}, "runningCount": 7}]},
         )
         assert api.shared_queue_budgets(projset_id="ps") == {
-            "QUEUE_CATEGORY_PUBLIC": 1, "QUEUE_CATEGORY_IDLE": 0}
+            ("QUEUE_CATEGORY_PUBLIC", "P1"): 1,
+            ("QUEUE_CATEGORY_PUBLIC", "P2"): 4,
+            ("QUEUE_CATEGORY_IDLE", "I1"): 0,
+        }
         assert _body(opener.requests[1])["queueCategory"] == "QUEUE_CATEGORY_PUBLIC"
         assert _body(opener.requests[2])["queueCategory"] == "QUEUE_CATEGORY_IDLE"
 
+    def test_shared_queue_budgets_are_per_queue(self):
+        # The limit is a per-queue config: a busy pool must not eat the slots
+        # of an idle one in the same project set.
+        api, opener = _authed(
+            {"items": [{"configKey": "max_idle_jobs_per_projset", "configValue": "5"}]},
+            {"items": [{"queue": {"queueId": "q1", "name": "BUSY"}, "runningCount": 5},
+                       {"queue": {"queueId": "q2", "name": "FREE"}, "runningCount": 0}]},
+        )
+        budgets = api.shared_queue_budgets(projset_id="ps")
+        assert budgets[("QUEUE_CATEGORY_IDLE", "BUSY")] == 0
+        assert budgets[("QUEUE_CATEGORY_IDLE", "FREE")] == 5
+        assert {category for category, _ in budgets} == {"QUEUE_CATEGORY_IDLE"}
+        assert len(opener.requests) == 2  # public has no limit: no job-count call
+
     def test_shared_queue_budgets_without_limits_are_unlimited(self):
         api, opener = _authed({"items": []})
-        assert api.shared_queue_budgets(projset_id="ps") == {
-            "QUEUE_CATEGORY_PUBLIC": None, "QUEUE_CATEGORY_IDLE": None}
+        assert api.shared_queue_budgets(projset_id="ps") == {}
         assert len(opener.requests) == 1  # no job-count calls needed
 
     def test_filter_queues(self):

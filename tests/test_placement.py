@@ -39,8 +39,7 @@ class FakeAPI:
                  shared_cards=None):
         self.dedicated = list(dedicated)
         self.shared = list(shared)
-        self.budgets = budgets if budgets is not None else {
-            "QUEUE_CATEGORY_PUBLIC": 4, "QUEUE_CATEGORY_IDLE": 5}
+        self.budgets = budgets if budgets is not None else {}
         self.waiting = waiting or {}                # queue_id -> waiting jobs
         self.waiting_cards = waiting_cards or {}    # queue_id -> cards they need
         self.shared_waiting = shared_waiting or {}  # (category, queue_id) -> waiting
@@ -150,7 +149,8 @@ class TestCapacity:
 
     def test_budget_is_per_mode(self):
         api = FakeAPI(shared=[shared_row("S", A100, 32, 0)],
-                      budgets={"QUEUE_CATEGORY_PUBLIC": 1, "QUEUE_CATEGORY_IDLE": 1})
+                      budgets={("QUEUE_CATEGORY_PUBLIC", "S"): 1,
+                               ("QUEUE_CATEGORY_IDLE", "S"): 1})
         jobs = [auto_job(f"j{i}", A100, 1, category=["public", "idle"]) for i in range(3)]
         placement, _, by_name = place(api, jobs)
         assert by_name["j0"].candidate.category == "QUEUE_CATEGORY_PUBLIC"
@@ -158,9 +158,18 @@ class TestCapacity:
         assert by_name["j2"].status == WAIT
         assert placement.deferred == {"j2"}
 
+    def test_a_full_queue_does_not_consume_another_queues_slots(self):
+        # The limit is per shared queue: 5 jobs running on A must not stop a
+        # job from starting on V in the same project set.
+        api = FakeAPI(shared=[shared_row("A", A100, 8, 0), shared_row("V", V100, 16, 0)],
+                      budgets={("QUEUE_CATEGORY_IDLE", "A"): 0,
+                               ("QUEUE_CATEGORY_IDLE", "V"): 5})
+        _, _, by_name = place(api, [auto_job("j", [A100, V100], 1, category="idle")])
+        assert by_name["j"].candidate.queue_name == "V"
+        assert by_name["j"].status == START
+
     def test_unlimited_budget(self):
-        api = FakeAPI(shared=[shared_row("S", A100, 32, 0)],
-                      budgets={"QUEUE_CATEGORY_PUBLIC": None, "QUEUE_CATEGORY_IDLE": None})
+        api = FakeAPI(shared=[shared_row("S", A100, 32, 0)], budgets={})
         placement, _, _ = place(api, [auto_job(f"j{i}", A100, 1) for i in range(10)])
         assert placement.counts() == {START: 10, QUEUE: 0, WAIT: 0}
 
@@ -188,7 +197,8 @@ class TestOverflow:
 
     def test_shared_only_queues_while_slots_remain_then_waits(self):
         api = FakeAPI(shared=[shared_row("S", A100, 8, 8)],
-                      budgets={"QUEUE_CATEGORY_PUBLIC": 1, "QUEUE_CATEGORY_IDLE": 0})
+                      budgets={("QUEUE_CATEGORY_PUBLIC", "S"): 1,
+                               ("QUEUE_CATEGORY_IDLE", "S"): 0})
         jobs = [auto_job(f"j{i}", A100, 4, category=["public", "idle"]) for i in range(2)]
         placement, _, by_name = place(api, jobs)
         assert (by_name["j0"].status, by_name["j1"].status) == (QUEUE, WAIT)

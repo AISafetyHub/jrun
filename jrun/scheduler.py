@@ -25,8 +25,8 @@ class Scheduler:
     All pending configs are installed by the submit command's single
     experiment modify; the scheduler only calls ``job run`` for them as
     slots free up. ``parallel_trials`` <= 0 means no concurrency limit.
-    Public/idle jobs additionally wait for a free per-projset submit slot
-    (read from the platform each poll). Constructing with just ``jrun_dir``
+    Public/idle jobs additionally wait for a free submit slot on their own
+    queue (read from the platform each poll). Constructing with just ``jrun_dir``
     and ``search_name`` is enough for PID management (is_running/stop).
     """
 
@@ -48,10 +48,12 @@ class Scheduler:
         self._api: PlatformAPI | None = None
 
     def _shared_slots(self, job: Job, cache: dict) -> int | None:
-        """Remaining public/idle submit slots for the job's mode, or None.
+        """Remaining submit slots on the job's own shared queue, or None.
 
-        None means dedicated, unlimited, or unknown (the run is attempted and
-        a platform rejection keeps the job Queued). ``cache`` is per poll.
+        The limit is configured per shared queue, so only the queue the job was
+        placed on matters. None means dedicated, unlimited, or unknown (the run
+        is attempted and a platform rejection keeps the job Queued). ``cache``
+        is per poll.
         """
         rc = job.resource_config
         category = normalize_queue_category(rc.queue_category)
@@ -68,15 +70,16 @@ class Scheduler:
             except (ApiError, ValueError) as e:
                 self._log(f"  Cannot read public/idle submit slots ({e}); trying anyway")
                 cache[key] = {}
-        return cache[key].get(category)
+        return cache[key].get((category, rc.queue_name))
 
     @staticmethod
     def _use_shared_slot(job: Job, cache: dict):
         rc = job.resource_config
         budgets = cache.get((rc.project_set_name, rc.project_name)) or {}
         category = normalize_queue_category(rc.queue_category)
-        if budgets.get(category) is not None:
-            budgets[category] -= 1
+        key = (category, rc.queue_name)
+        if budgets.get(key) is not None:
+            budgets[key] -= 1
 
     @property
     def _scheduler_dir(self) -> Path:
