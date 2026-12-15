@@ -85,8 +85,10 @@ JSON，其余信息走 stderr，且**不会交互**：确认类提示按 `--yes`
   `active` = userinfo 的 `disabledTime` 为空或 `"0"`。
 - `jrun queues --json`：`{"queues": [{category, queue_name, queue_id, region_name, zone_name,
   cluster_id, zone_id, project_set_name, projset_id, project_name, proj_id,
-  resources: [{model, total, used, free}], running, limit, waiting}]}`。
+  resources: [{model, total, used, free}], running, limit, waiting, waiting_cards}]}`。
   共享资源池行通常没有项目集字段；用 `--projset-id` 限定调用者视角。
+  idle 行的 `total`/`free` 恒为 `null`（闲时可用整个集群的卡，平台不返回集群总数），
+  `used` 是闲时任务占用的卡，读取失败时也为 `null`；`waiting`/`waiting_cards` 只计闲时排队。
 - `jrun submit --json`（含 `--dry-run`）：
   ```json
   {"dry_run": false, "search_name": "s", "experiment": {"name": "...", "id": "..."},
@@ -103,8 +105,10 @@ JSON，其余信息走 stderr，且**不会交互**：确认类提示按 `--yes`
   tracker 条目（含 scheduler 的 `queued-*`），未提交的名字在 `not_submitted`。
   `auto` / `accelerator_choices` 取自 auto 选队列**之前**的任务。
 - `jrun job status --json`：`{"jobs": [{job_id, name, search_name, status, params,
-  submitted_at, experiment_id, experiment_name, platform, remote}], "searches": {name:
-  {config_file, submitted_at, job_ids, scheduler_pid}}}`（忽略 `-n`）。
+  submitted_at, experiment_id, experiment_name, platform, remote, queue_name,
+  queue_category}], "searches": {name:
+  {config_file, submitted_at, job_ids, scheduler_pid}}}`（忽略 `-n`）。`queue_name` /
+  `queue_category` 可能为 `null`（旧条目、或队列信息尚未刷新），服务端原样透传。
 - `jrun job stop --json`：`{"results": {job_id: {ok, name, status, error?}}}`；未追踪的
   名字/ID 返回 `{ok: false, missing: true}`，退出码 0。
 - `jrun job remove --json`：`{"removed", "still_active", "missing"}`，未追踪时 `missing`。

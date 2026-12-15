@@ -107,7 +107,12 @@ def experiment_jobs(name_or_id, status, proj_id, projset_id):
         return
     jobs.sort(key=lambda j: int(j.get("createdTime") or 0), reverse=True)
     click.echo(f"Experiment '{exp_name}' (id={exp_id}): {len(jobs)} job(s)")
-    print_experiment_job_table(jobs, job_urls=_job_urls(jobs, exp, exp_name))
+    try:
+        kinds = api.queue_kinds(proj_id=proj_id, projset_id=projset_id)
+    except ApiError:
+        kinds = {}  # a browsing command: an unreadable queue list costs the column
+    print_experiment_job_table(jobs, job_urls=_job_urls(jobs, exp, exp_name),
+                               kinds=kinds)
 
 
 def _job_urls(jobs: list[dict], exp: dict, exp_name: str) -> dict:

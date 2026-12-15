@@ -397,6 +397,24 @@ def _drop_replaced(project: Project, replacements: dict[str, str],
             project.remove_job(old_id)
 
 
+def _tracked_entry(job: Job, job_id: str, spec: ExperimentSpec | None) -> dict:
+    """Tracker row for a started job, with the queue it really runs on.
+
+    The queue may come from the ``experiment:`` block, from an explicit
+    ``resource_config`` or from auto placement, so resolve it the same way
+    the platform document is built.
+    """
+    target = job_target(job, spec)
+    return {
+        "job_id": job_id,
+        "name": job.name,
+        "params": job.params,
+        "queue_name": target.queue_name,
+        "queue_category": (queue_category_alias(target.category)
+                           if target.category else None),
+    }
+
+
 def submit_jobs(project: Project, platform: PlatformClient,
                 resolved: ResolvedExperiment, search_name: str, config_file: str,
                 jobs: list[Job], sched_params: dict, *,
@@ -448,7 +466,7 @@ def submit_jobs(project: Project, platform: PlatformClient,
     with progress(immediate, label="Submitting",
                   item_show_func=lambda j: j.name if j else "") as bar:
         started = _run_all(platform, bar, resolved.id, err_echo)
-    entries = [{"job_id": started[j.name], "name": j.name, "params": j.params}
+    entries = [_tracked_entry(j, started[j.name], resolved.spec)
                for j in immediate if j.name in started]
     project.record_search(search_name, config_file, entries,
                           experiment_id=resolved.id, experiment_name=resolved.name)
@@ -601,8 +619,11 @@ def submit_single(project: Project, platform: PlatformClient,
     # The previous local mapping stays until both modify and run succeed.
     _install(platform, resolved, [job])
     job_id = _run_one(platform, job, resolved.id)
+    target = job_target(job, resolved.spec)
     project.record_single_job(job_id, job.name, experiment_id=resolved.id,
-                              experiment_name=resolved.name)
+                              experiment_name=resolved.name,
+                              queue_name=target.queue_name,
+                              queue_category=target.category)
     if existing and existing[0] != job_id:
         project.remove_job(existing[0])
     echo(f"Submitted → {job_id[:8]}")

@@ -2,6 +2,7 @@
 
 import pytest
 
+from jrun.api import PlatformAPI
 from jrun.errors import ApiError, ConfigError
 from jrun.models import (ExperimentSpec, Job, ResourceConfig, RoleConfig,
                          job_target)
@@ -36,7 +37,7 @@ def shared_row(name, model, total, used, qid=None, region="北京-大兴", zone=
 class FakeAPI:
     def __init__(self, dedicated=(), shared=(), budgets=None, waiting=None,
                  shared_waiting=None, waiting_error=False, waiting_cards=None,
-                 shared_cards=None):
+                 shared_cards=None, extra_waiting=None):
         self.dedicated = list(dedicated)
         self.shared = list(shared)
         self.budgets = budgets if budgets is not None else {}
@@ -45,6 +46,7 @@ class FakeAPI:
         self.shared_waiting = shared_waiting or {}  # (category, queue_id) -> waiting
         self.shared_cards = shared_cards or {}      # (category, queue_id) -> cards
         self.waiting_error = waiting_error
+        self.extra_waiting = extra_waiting or {}    # queue_id -> extra Pending rows
         self.list_calls = []
         self.budget_calls = 0
         self.waiting_calls = []
@@ -66,14 +68,18 @@ class FakeAPI:
         self.budget_calls += 1
         return dict(self.budgets)
 
+    # The real filter (drops preemptible low jobs) on top of the fake rows.
+    dedicated_waiting_jobs = PlatformAPI.dedicated_waiting_jobs
+
     def queue_waiting_jobs(self, queue_id, proj_id=None, projset_id=None):
         self.waiting_calls.append(queue_id)
         if self.waiting_error:
             raise ApiError("job/select", 403, "forbidden")
         count = self.waiting.get(queue_id, 0)
         cards = self.waiting_cards.get(queue_id, count)   # default: 1 card each
-        return ([{"totalAcceleratorCount": cards}]
-                + [{"totalAcceleratorCount": 0}] * (count - 1))
+        base = ([{"totalAcceleratorCount": cards}]
+                + [{"totalAcceleratorCount": 0}] * (count - 1)) if count else []
+        return base + list(self.extra_waiting.get(queue_id, []))
 
     def shared_waiting_counts(self, proj_id=None, projset_id=None):
         self.shared_waiting_calls += 1
@@ -146,6 +152,26 @@ class TestCapacity:
         api = FakeAPI(shared=[shared_row("S", A100, 8, 8)])
         _, _, by_name = place(api, [auto_job("j", A100, 4, category="idle")])
         assert by_name["j"].status == START
+
+    def test_idle_is_not_bounded_by_the_public_quota_total(self):
+        # A pool whose public quota is 0 (or below the job) still runs idle jobs
+        # on the cluster's cards; the public quota total does not bound idle.
+        api = FakeAPI(shared=[shared_row("S", A100, 0, 0)])
+        _, _, by_name = place(api, [auto_job("j", A100, 16, category="idle")])
+        assert by_name["j"].status == START
+        with pytest.raises(ConfigError):
+            place(FakeAPI(shared=[shared_row("S", A100, 0, 0)]),
+                  [auto_job("p", A100, 16, category="public")])
+
+    def test_idle_start_leaves_the_public_free_cards(self):
+        # 8 public cards free: an idle start first must not take them from the
+        # public job placed after it in the same batch.
+        api = FakeAPI(shared=[shared_row("S", A100, 16, 8)])
+        jobs = [auto_job("i", A100, 8, category="idle"),
+                auto_job("p", A100, 8, category="public")]
+        _, _, by_name = place(api, jobs)
+        assert by_name["i"].status == START
+        assert by_name["p"].status == START
 
     def test_budget_is_per_mode(self):
         api = FakeAPI(shared=[shared_row("S", A100, 32, 0)],
@@ -290,6 +316,28 @@ class TestFifo:
         assert by_name["j"].status == QUEUE
         assert by_name["j"].waiting_cards == 4
 
+    def test_waiting_low_jobs_do_not_block(self):
+        # Preemptible low jobs neither block the FIFO queue nor eat its free cards.
+        low = [{"priority": "low", "totalAcceleratorCount": 8}]
+        api = FakeAPI(dedicated=[dedicated_row("D", A100, 8, 5)],
+                      extra_waiting={"id-D": low})
+        _, _, by_name = place(api, [auto_job("j", A100, 2, category="dedicated")])
+        assert by_name["j"].status == START
+        assert by_name["j"].waiting == 0 and by_name["j"].waiting_cards == 0
+        # The same queue with a high job asking for 8 cards is blocked.
+        high = [{"priority": "high", "totalAcceleratorCount": 8}]
+        api = FakeAPI(dedicated=[dedicated_row("D", A100, 8, 5)],
+                      extra_waiting={"id-D": high})
+        _, _, by_name = place(api, [auto_job("j", A100, 2, category="dedicated")])
+        assert by_name["j"].status == QUEUE
+
+    def test_low_usage_does_not_hide_free_cards(self):
+        row = dedicated_row("D", A100, 56, 53)
+        row["usedQuota"]["computing"][A100]["used"]["low"] = 4
+        _, _, by_name = place(FakeAPI(dedicated=[row]),
+                              [auto_job("j", A100, 2, category="dedicated")])
+        assert by_name["j"].status == START
+
     def test_traverse_queue_still_starts(self):
         api = FakeAPI(dedicated=[dedicated_row("trav", A100, 8, 0, strategy=1)],
                       waiting={"id-trav": 3})
@@ -329,13 +377,15 @@ class TestFifo:
         _, _, by_name = place(api, [auto_job("j", A100, 8, category="public")])
         assert by_name["j"].status == START
 
-    def test_idle_blocked_by_waiting_public_jobs(self):
-        api = FakeAPI(shared=[shared_row("S", A100, 16, 0)],
-                      shared_waiting={(PUB, "id-S"): 1},
-                      shared_cards={(PUB, "id-S"): 20})
+    def test_idle_not_blocked_by_waiting_public_jobs(self):
+        # Idle may be scheduled on any card of the cluster, so public jobs
+        # queued on the public quota do not hold it up (2026-12-15).
+        api = FakeAPI(shared=[shared_row("S", A100, 16, 16)],
+                      shared_waiting={(PUB, "id-S"): 6},
+                      shared_cards={(PUB, "id-S"): 192})
         _, _, by_name = place(api, [auto_job("j", A100, 8, category="idle")])
-        assert by_name["j"].status == QUEUE
-        assert by_name["j"].waiting == 1
+        assert by_name["j"].status == START
+        assert by_name["j"].waiting == 0
 
     def test_idle_blocked_by_waiting_idle_jobs(self):
         api = FakeAPI(shared=[shared_row("S", A100, 16, 0)],

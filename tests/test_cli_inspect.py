@@ -54,6 +54,75 @@ class TestQueues:
         )
 
     @patch("jrun.commands.inspect.PlatformAPI")
+    def test_queues_long_names_keep_number_columns_aligned(self, mock_api_cls, runner,
+                                                            tmp_path, monkeypatch):
+        # A 26-char model and a 17-wide CJK cluster used to overflow their
+        # fixed widths and shift TOTAL..WAIT_CARDS right by that much.
+        from jrun.api import PlatformAPI as RealAPI
+        from jrun.formatter import display_width
+        mock_api_cls.queue_free_resources = RealAPI.queue_free_resources
+        monkeypatch.chdir(tmp_path)
+        mock_api = MagicMock()
+        mock_api.list_shared_queues.return_value = [{
+            "queueId": "s1", "name": "Flagos-Pool-CAMBRICON-MLU590",
+            "acceleratorModel": "CAMBRICON_MLU590-M9DE-80GB",
+            "quota": {"acceleratorCount": 16}, "used": {"acceleratorCount": 4},
+            "clusterDisplayName": "中科大脑-摩尔无锡", "zoneDisplayName": "可用区A",
+            "queueCategory": "QUEUE_CATEGORY_PUBLIC",
+        }]
+        mock_api.list_shared_queue_job_counts.return_value = []
+        mock_api.shared_queue_limits.return_value = {}
+        mock_api.shared_waiting_counts.return_value = {}
+        mock_api.shared_waiting_cards.return_value = {}
+        mock_api_cls.return_value = mock_api
+
+        result = runner.invoke(cli, ["queues", "--category", "public"])
+
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        header = next(line for line in lines if "WAIT_CARDS" in line)
+        row = next(line for line in lines if "Flagos-Pool-CAMBRICON-MLU590" in line)
+        assert display_width(header) == display_width(row)
+        assert display_width(header[:header.index("TOTAL") + 5]) == \
+            display_width(row[:row.index(" 16 ") + 3])
+
+    @patch("jrun.commands.inspect.PlatformAPI")
+    def test_queues_all_lists_every_shared_pool(self, mock_api_cls, runner, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        mock_api = MagicMock()
+        mock_api.list_shared_queues.return_value = []
+        mock_api.list_queues.return_value = []
+        mock_api.list_shared_queue_job_counts.return_value = []
+        mock_api.shared_queue_limits.return_value = {}
+        mock_api.shared_waiting_counts.return_value = {}
+        mock_api.shared_waiting_cards.return_value = {}
+        mock_api_cls.return_value = mock_api
+
+        result = runner.invoke(cli, ["queues", "--all", "--category", "public"])
+
+        assert result.exit_code == 0, result.output
+        assert all(call.kwargs["all_pools"] is True
+                   for call in mock_api.list_shared_queues.call_args_list)
+
+    @patch("jrun.commands.inspect.PlatformAPI")
+    def test_queues_default_scopes_shared_pools(self, mock_api_cls, runner, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        mock_api = MagicMock()
+        mock_api.list_shared_queues.return_value = []
+        mock_api.list_queues.return_value = []
+        mock_api.list_shared_queue_job_counts.return_value = []
+        mock_api.shared_queue_limits.return_value = {}
+        mock_api.shared_waiting_counts.return_value = {}
+        mock_api.shared_waiting_cards.return_value = {}
+        mock_api_cls.return_value = mock_api
+
+        result = runner.invoke(cli, ["queues", "--category", "public"])
+
+        assert result.exit_code == 0, result.output
+        assert all(call.kwargs["all_pools"] is False
+                   for call in mock_api.list_shared_queues.call_args_list)
+
+    @patch("jrun.commands.inspect.PlatformAPI")
     def test_queues_ids_flag(self, mock_api_cls, runner, tmp_path, monkeypatch):
         self._use_real_quota_parser(mock_api_cls)
         monkeypatch.chdir(tmp_path)
@@ -173,6 +242,9 @@ class TestQueuesWaiting:
         mock_api.shared_waiting_counts.return_value = {}
         mock_api.shared_waiting_cards.return_value = {}
         mock_api.queue_waiting_jobs.return_value = []
+        mock_api.dedicated_waiting_jobs.side_effect = (
+            lambda *a, **kw: RealAPI.dedicated_waiting_jobs(mock_api, *a, **kw))
+        mock_api.shared_idle_used_cards.return_value = {}
         mock_api_cls.return_value = mock_api
         return mock_api
 
@@ -191,6 +263,24 @@ class TestQueuesWaiting:
             "qid-1", proj_id="p1", projset_id="ps1")
 
     @patch("jrun.commands.inspect.PlatformAPI")
+    def test_preemptible_low_jobs_are_left_out(self, mock_api_cls, runner):
+        queue = {**SAMPLE_QUEUE, "scheduleStrategy": 0, "usedQuota": {"computing": {
+            "NVIDIA_A100-SXM4-40GB": {"total": {"high": 56, "medium": 0},
+                                      "used": {"high": 53, "low": 4}}}}}
+        api = self._api(mock_api_cls, dedicated=[queue])
+        api.queue_waiting_jobs.return_value = [
+            {"priority": "low", "totalAcceleratorCount": 8},
+            {"priority": "high", "totalAcceleratorCount": 2}]
+        result = runner.invoke(cli, ["queues", "--category", "dedicated"])
+        assert result.exit_code == 0, result.output
+        row = next(l for l in result.output.splitlines() if "jiuding_airs1_h100" in l)
+        assert "NVIDIA_A100-SXM4-40GB" in row
+        assert row.split()[row.split().index("NVIDIA_A100-SXM4-40GB") + 1:][:3] == \
+            ["56", "53", "3"]
+        assert _waiting_cell(result.output, "jiuding_airs1_h100") == "1"
+        assert _wait_cards_cell(result.output, "jiuding_airs1_h100") == "2"
+
+    @patch("jrun.commands.inspect.PlatformAPI")
     def test_traverse_queue_is_not_counted(self, mock_api_cls, runner):
         api = self._api(mock_api_cls, dedicated=[{**SAMPLE_QUEUE, "scheduleStrategy": 1}])
         result = runner.invoke(cli, ["queues", "--category", "dedicated"])
@@ -198,7 +288,7 @@ class TestQueuesWaiting:
         api.queue_waiting_jobs.assert_not_called()
 
     @patch("jrun.commands.inspect.PlatformAPI")
-    def test_shared_pool_waiting_is_priority_aware(self, mock_api_cls, runner):
+    def test_shared_pool_waiting_is_per_mode(self, mock_api_cls, runner):
         pool = {"queueId": "s", "name": "Public-Pool-A100", "clusterDisplayName": "c",
                 "quota": {"acceleratorCount": 8}, "used": {"acceleratorCount": 3}}
         api = self._api(mock_api_cls, shared=[pool])
@@ -209,10 +299,10 @@ class TestQueuesWaiting:
         public = runner.invoke(cli, ["queues", "--category", "public"])
         idle = runner.invoke(cli, ["queues", "--category", "idle"])
         assert _waiting_cell(public.output, "Public-Pool-A100") == "2"
-        assert _waiting_cell(idle.output, "Public-Pool-A100") == "7"
-        # Idle jobs queue behind the public ones, so their cards are added too.
+        # Idle may use any card of the cluster: only idle jobs wait ahead of it.
+        assert _waiting_cell(idle.output, "Public-Pool-A100") == "5"
         assert _wait_cards_cell(public.output, "Public-Pool-A100") == "64"
-        assert _wait_cards_cell(idle.output, "Public-Pool-A100") == "72"
+        assert _wait_cards_cell(idle.output, "Public-Pool-A100") == "8"
         api.shared_waiting_cards.assert_called_with(
             api.shared_waiting_counts.return_value)
 
@@ -225,6 +315,74 @@ class TestQueuesWaiting:
         assert result.exit_code == 0, result.output
         assert _waiting_cell(result.output, "jiuding_airs1_h100") == "-"
         assert _wait_cards_cell(result.output, "jiuding_airs1_h100") == "-"
+
+
+def _row(output, category, queue_name):
+    """Cells of the table row for ``queue_name`` listed under ``category``."""
+    return next(line.split() for line in output.splitlines()
+                if queue_name in line and line.split()[0] == category)
+
+
+class TestQueuesIdleCards:
+    """Public rows show the public quota; idle rows only what idle jobs hold.
+
+    Numbers from Public-Pool-Nvidia-H100 on 2026-12-15: public quota 424 with
+    400 used, idle jobs holding 58 cards that the pool's ``used`` leaves out.
+    """
+
+    POOL = {"queueId": "h100", "name": "Public-Pool-Nvidia-H100",
+            "clusterDisplayName": "c", "acceleratorModel": "H100",
+            "quota": {"acceleratorCount": 424}, "used": {"acceleratorCount": 400}}
+
+    def _api(self, mock_api_cls):
+        api = TestQueuesWaiting._api(mock_api_cls, shared=[self.POOL])
+        api.shared_waiting_counts.return_value = {
+            ("QUEUE_CATEGORY_PUBLIC", "h100"): 6, ("QUEUE_CATEGORY_IDLE", "h100"): 1}
+        api.shared_waiting_cards.return_value = {
+            ("QUEUE_CATEGORY_PUBLIC", "h100"): 192, ("QUEUE_CATEGORY_IDLE", "h100"): 4}
+        api.shared_idle_used_cards.return_value = {"h100": 58}
+        return api
+
+    @patch("jrun.commands.inspect.PlatformAPI")
+    def test_public_and_idle_rows_differ(self, mock_api_cls, runner):
+        api = self._api(mock_api_cls)
+        result = runner.invoke(cli, ["queues"])
+        assert result.exit_code == 0, result.output
+        # MODEL TOTAL USED FREE RUN/LIMIT WAITING WAIT_CARDS
+        assert _row(result.output, "public", "Public-Pool-Nvidia-H100")[-7:] == [
+            "H100", "424", "400", "24", "-", "6", "192"]
+        assert _row(result.output, "idle", "Public-Pool-Nvidia-H100")[-7:] == [
+            "H100", "-", "58", "-", "-", "1", "4"]
+        api.shared_idle_used_cards.assert_called_once_with(["h100"])
+
+    @patch("jrun.commands.inspect.PlatformAPI")
+    def test_idle_used_read_failure_shows_dash(self, mock_api_cls, runner):
+        from jrun.errors import ApiError
+        api = self._api(mock_api_cls)
+        api.shared_idle_used_cards.side_effect = ApiError("job/select", 500, "boom")
+        result = runner.invoke(cli, ["queues", "--category", "idle"])
+        assert result.exit_code == 0, result.output
+        assert _row(result.output, "idle", "Public-Pool-Nvidia-H100")[-7:-3] == [
+            "H100", "-", "-", "-"]
+
+    @patch("jrun.commands.inspect.PlatformAPI")
+    def test_public_only_skips_idle_read(self, mock_api_cls, runner):
+        api = self._api(mock_api_cls)
+        result = runner.invoke(cli, ["queues", "--category", "public"])
+        assert result.exit_code == 0, result.output
+        api.shared_idle_used_cards.assert_not_called()
+
+    @patch("jrun.commands.inspect.PlatformAPI")
+    def test_idle_json_has_nulls_when_read_fails(self, mock_api_cls, runner):
+        from jrun.errors import ApiError
+        api = self._api(mock_api_cls)
+        api.shared_idle_used_cards.side_effect = ApiError("job/select", 500, "boom")
+        result = runner.invoke(cli, ["queues", "--category", "idle", "--json"])
+        assert result.exit_code == 0, result.output
+        row = json.loads(result.output)["queues"][0]
+        assert row["resources"] == [{"model": "H100", "total": None, "used": None,
+                                     "free": None}]
+        assert (row["waiting"], row["waiting_cards"]) == (1, 4)
 
 
 class TestGpuUsage:
@@ -338,6 +496,77 @@ class TestGpuUsage:
         assert result.exit_code == 1
         assert "admin token" in result.output
 
+    def _category_api(self, mock_api_cls, monkeypatch, tmp_path, items):
+        monkeypatch.chdir(tmp_path)
+        api = self._mock_api(mock_api_cls, items)
+        api.queue_kinds.return_value = {"q-ded": "dedicated", "q-shared": "shared"}
+        return api
+
+    @patch("jrun.commands.inspect.PlatformAPI")
+    def test_category_column_from_queue_and_priority(self, mock_api_cls, runner,
+                                                    tmp_path, monkeypatch):
+        api = self._category_api(mock_api_cls, monkeypatch, tmp_path, [
+            {"jobId": "aaaaaaaa-1", "queueId": "q-ded", "queueName": "ded-queue",
+             "priority": "high", "stateName": "Running", "acceleratorReq": 8},
+            {"jobId": "bbbbbbbb-1", "queueId": "q-shared", "queueName": "Public-Pool-H20",
+             "priority": "low", "stateName": "Running", "acceleratorReq": 8},
+            {"jobId": "cccccccc-1", "queueId": "missing", "queueName": "other",
+             "stateName": "Running", "acceleratorReq": 8},
+        ])
+        result = runner.invoke(cli, ["gpu-usage"])
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        assert "CATEGORY" in lines[0]
+        start = lines[0].index("CATEGORY")
+        cell = lambda prefix: next(l for l in lines if prefix in l)[start:start + 10].strip()
+        # A dedicated queue is dedicated even at priority high; a shared pool
+        # follows its pinned priority; an unlisted queue stays unknown.
+        assert cell("aaaaaaaa") == "dedicated"
+        assert cell("bbbbbbbb") == "idle"
+        assert cell("cccccccc") == "-"
+        api.queue_kinds.assert_called_once_with(proj_id=None, projset_id=None)
+
+    @patch("jrun.commands.inspect.PlatformAPI")
+    def test_category_filter(self, mock_api_cls, runner, tmp_path, monkeypatch):
+        self._category_api(mock_api_cls, monkeypatch, tmp_path, [
+            {"jobId": "aaaaaaaa-1", "queueId": "q-ded", "queueName": "ded-queue",
+             "stateName": "Running", "acceleratorReq": 8},
+            {"jobId": "bbbbbbbb-1", "queueId": "q-shared", "queueName": "Public-Pool-H20",
+             "priority": "high", "stateName": "Running", "acceleratorReq": 8},
+        ])
+        result = runner.invoke(cli, ["gpu-usage", "--category", "public"])
+        assert result.exit_code == 0, result.output
+        assert "bbbbbbbb" in result.output
+        assert "aaaaaaaa" not in result.output
+
+    @patch("jrun.commands.inspect.PlatformAPI")
+    def test_category_dash_when_queue_list_fails(self, mock_api_cls, runner,
+                                                tmp_path, monkeypatch):
+        from jrun.errors import ApiError
+        api = self._category_api(mock_api_cls, monkeypatch, tmp_path, [
+            {"jobId": "aaaaaaaa-1", "queueId": "q-ded", "queueName": "ded-queue",
+             "stateName": "Running", "acceleratorReq": 8},
+        ])
+        api.queue_kinds.side_effect = ApiError("queue/select", 403, "forbidden")
+        result = runner.invoke(cli, ["gpu-usage"])
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        start = lines[0].index("CATEGORY")
+        assert next(l for l in lines if "aaaaaaaa" in l)[start:start + 10].strip() == "-"
+
+    @patch("jrun.commands.inspect.PlatformAPI")
+    def test_category_filter_fails_when_queue_list_fails(self, mock_api_cls, runner,
+                                                        tmp_path, monkeypatch):
+        from jrun.errors import ApiError
+        api = self._category_api(mock_api_cls, monkeypatch, tmp_path, [
+            {"jobId": "aaaaaaaa-1", "queueId": "q-ded", "queueName": "ded-queue",
+             "stateName": "Running", "acceleratorReq": 8},
+        ])
+        api.queue_kinds.side_effect = ApiError("queue/select", 403, "forbidden")
+        result = runner.invoke(cli, ["gpu-usage", "--category", "public"])
+        assert result.exit_code == 1
+        assert "forbidden" in result.output
+
 
 class TestQueuesJson:
     @patch("jrun.commands.inspect.PlatformAPI")
@@ -358,6 +587,7 @@ class TestQueuesJson:
         mock_api.shared_queue_limits.return_value = {"max_idle_jobs_per_projset": 5}
         mock_api.shared_waiting_counts.return_value = {}
         mock_api.shared_waiting_cards.return_value = {}
+        mock_api.shared_idle_used_cards.return_value = {"shared-q": 6}
         mock_api_cls.return_value = mock_api
 
         result = runner.invoke(cli, ["queues", "--category", "idle", "--projset-id", "ps-1",
@@ -368,7 +598,8 @@ class TestQueuesJson:
         assert row["category"] == "idle"
         assert row["queue_name"] == "Public-Pool-H20"
         assert row["queue_id"] == "shared-q"
-        assert row["resources"] == [{"model": "H20", "total": 8, "used": 3, "free": 5}]
+        # Idle rows: the cluster capacity is unknown, used = cards idle jobs hold.
+        assert row["resources"] == [{"model": "H20", "total": None, "used": 6, "free": None}]
         assert (row["running"], row["limit"]) == (2, 5)
         assert mock_api.list_shared_queues.call_args.kwargs["projset_id"] == "ps-1"
 

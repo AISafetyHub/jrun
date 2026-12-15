@@ -7,20 +7,26 @@ import click
 from jrun.commands import echo_json, open_project, refresh_statuses
 from jrun.formatter import StatusFormatter
 from jrun.platform import PlatformClient
-from jrun.project import Project, build_job_url
+from jrun.project import Project, build_job_url, job_queue
 from jrun.remote import RemoteRegistry
 from jrun.scheduler import Scheduler
 from jrun.tracking import (find_tracked_job, is_queued_id, refresh_job_for_display,
                            sync_remote_jobs)
+
+# Display order of the categories a search can span (auto placement may put
+# different trials in different pools).
+_CATEGORY_ORDER = ("dedicated", "public", "idle", "shared")
 
 
 @click.command("status")
 @click.argument("name_or_id", required=False)
 @click.option("--status", "-s", multiple=True, help="Filter by status")
 @click.option("-n", "max_jobs", default=10, help="Max jobs to show (0 for all)")
+@click.option("--queue", "show_queue", is_flag=True,
+              help="Also show the queue name column (default: category only)")
 @click.option("--json", "as_json", is_flag=True,
               help="Print the refreshed jobs as JSON (all matches; -n is ignored)")
-def status_cmd(name_or_id, status, max_jobs, as_json):
+def status_cmd(name_or_id, status, max_jobs, show_queue, as_json):
     """Show job status."""
     project = open_project()
     platform = PlatformClient()
@@ -39,27 +45,37 @@ def status_cmd(name_or_id, status, max_jobs, as_json):
 
     if name_or_id:
         if name_or_id in tracker.get("searches", {}):
-            _show_search_jobs(project, platform, formatter, tracker, name_or_id, status_filter, max_jobs)
+            _show_search_jobs(project, platform, formatter, tracker, name_or_id,
+                              status_filter, max_jobs, show_queue)
             return
 
         found = find_tracked_job(tracker, name_or_id)
         if found:
-            _show_single_job(project, platform, formatter, found[0], tracker)
+            _show_single_job(project, platform, formatter, found[0], tracker, show_queue)
             return
 
         for sname, sinfo in tracker.get("searches", {}).items():
             if name_or_id.lower() in sname.lower():
-                _show_search_jobs(project, platform, formatter, tracker, sname, status_filter, max_jobs)
+                _show_search_jobs(project, platform, formatter, tracker, sname,
+                                  status_filter, max_jobs, show_queue)
                 return
 
         click.echo(f"No job or search matching '{name_or_id}'.")
         return
 
-    _show_all_jobs(project, platform, formatter, tracker, status_filter, max_jobs)
+    _show_all_jobs(project, platform, formatter, tracker, status_filter, max_jobs,
+                   show_queue)
+
+
+def _category_summary(categories: list[str]) -> str:
+    """The distinct categories a search spans, in a stable order."""
+    known = [category for category in _CATEGORY_ORDER if category in categories]
+    return ",".join(known) or "-"
 
 
 def _show_all_jobs(project: Project, platform: PlatformClient, formatter: StatusFormatter,
-                   tracker: dict, status_filter: set | None, max_jobs: int):
+                   tracker: dict, status_filter: set | None, max_jobs: int,
+                   show_queue: bool = False):
     searches = tracker.get("searches", {})
     standalone_jobs = {
         jid: info for jid, info in tracker.get("jobs", {}).items()
@@ -74,6 +90,7 @@ def _show_all_jobs(project: Project, platform: PlatformClient, formatter: Status
     for sname, sinfo in searches.items():
         job_ids = sinfo.get("job_ids", [])
         statuses = []
+        categories = []
         for jid in job_ids:
             job_info = tracker["jobs"].get(jid)
             if job_info:
@@ -84,12 +101,14 @@ def _show_all_jobs(project: Project, platform: PlatformClient, formatter: Status
                 else:
                     refresh_job_for_display(project, platform, jid, job_info)
                 statuses.append(job_info.get("status", "?"))
+                categories.append(job_queue(job_info)[1])
         if status_filter and not any(s in status_filter for s in statuses):
             continue
         counts = Counter(statuses)
         summary = ", ".join(f"{v} {k}" for k, v in counts.items())
         n_jobs = len(job_ids)
-        rows.append((f"{sname} ({n_jobs} jobs)", summary, sinfo.get("submitted_at", ""), None, "search"))
+        rows.append((f"{sname} ({n_jobs} jobs)", summary, sinfo.get("submitted_at", ""),
+                     None, "search", _category_summary(categories), None))
 
     job_urls = {}
     for jid, info in standalone_jobs.items():
@@ -97,7 +116,9 @@ def _show_all_jobs(project: Project, platform: PlatformClient, formatter: Status
         if status_filter and info.get("status") not in status_filter:
             continue
         job_urls[jid] = build_job_url(jid, info.get("platform"), info.get("experiment_name"))
-        rows.append((info["name"], info.get("status", "?"), info.get("submitted_at", ""), jid, "job"))
+        queue_name, category = job_queue(info)
+        rows.append((info["name"], info.get("status", "?"), info.get("submitted_at", ""),
+                     jid, "job", category, queue_name))
 
     if not rows:
         click.echo("No jobs match the filter.")
@@ -107,7 +128,7 @@ def _show_all_jobs(project: Project, platform: PlatformClient, formatter: Status
     if max_jobs > 0 and total > max_jobs:
         rows = rows[:max_jobs]
 
-    formatter.print_summary_table(rows, job_urls)
+    formatter.print_summary_table(rows, job_urls, show_queue=show_queue)
 
     if max_jobs > 0 and total > max_jobs:
         click.echo(f"\n... showing {max_jobs}/{total} entries (use -n to show more)")
@@ -120,7 +141,8 @@ def _show_all_jobs(project: Project, platform: PlatformClient, formatter: Status
 
 
 def _show_search_jobs(project: Project, platform: PlatformClient, formatter: StatusFormatter,
-                      tracker: dict, search_name: str, status_filter: set | None, max_jobs: int):
+                      tracker: dict, search_name: str, status_filter: set | None,
+                      max_jobs: int, show_queue: bool = False):
     search = tracker["searches"][search_name]
     click.echo(f"Search: {search_name}")
     click.echo(f"Config: {search['config_file']}")
@@ -150,18 +172,18 @@ def _show_search_jobs(project: Project, platform: PlatformClient, formatter: Sta
     if max_jobs > 0 and total > max_jobs:
         jobs = dict(list(jobs.items())[:max_jobs])
 
-    formatter.print_job_table(jobs)
+    formatter.print_job_table(jobs, show_queue=show_queue)
 
     if max_jobs > 0 and total > max_jobs:
         click.echo(f"\n... showing {max_jobs}/{total} jobs (use -n to show more)")
 
 
 def _show_single_job(project: Project, platform: PlatformClient, formatter: StatusFormatter,
-                     job_id: str, tracker: dict):
+                     job_id: str, tracker: dict, show_queue: bool = False):
     tracked_info = tracker.get("jobs", {}).get(job_id)
     if tracked_info:
         refresh_job_for_display(project, platform, job_id, tracked_info)
-        formatter.print_job_table({job_id: tracked_info})
+        formatter.print_job_table({job_id: tracked_info}, show_queue=show_queue)
         return
     job_info = platform.get_job_info(job_id)
     new_status = job_info.get("status") if isinstance(job_info, dict) else None
@@ -171,7 +193,7 @@ def _show_single_job(project: Project, platform: PlatformClient, formatter: Stat
 
 
 _JSON_FIELDS = ("name", "search_name", "status", "params", "submitted_at", "experiment_id",
-                "experiment_name", "platform", "remote")
+                "experiment_name", "platform", "remote", "queue_name", "queue_category")
 
 
 def _select_ids(tracker: dict, name_or_id: str | None) -> list[str]:

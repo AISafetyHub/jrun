@@ -1,7 +1,7 @@
 import pytest
 from urllib.parse import parse_qs, urlparse
 
-from jrun.project import Project, build_job_url
+from jrun.project import Project, build_job_url, job_queue
 
 
 @pytest.fixture
@@ -69,6 +69,71 @@ class TestProjectTracker:
         tracker = project.load_tracker()
         assert tracker["jobs"]["j1"]["status"] == "Running"
         assert tracker["jobs"]["j1"]["platform"] == platform
+
+    def test_record_single_job_keeps_queue(self, project):
+        project.record_single_job("j1", "job", queue_name="q-1",
+                                  queue_category="public")
+        info = project.load_tracker()["jobs"]["j1"]
+        assert (info["queue_name"], info["queue_category"]) == ("q-1", "public")
+
+    def test_record_search_keeps_queue_per_job(self, project):
+        entries = [{"job_id": "j1", "name": "job-1", "params": {},
+                    "queue_name": "q-1", "queue_category": "idle"}]
+        project.record_search("s1", "config.yaml", entries)
+        info = project.load_tracker()["jobs"]["j1"]
+        assert info["queue_name"] == "q-1"
+        assert info["queue_category"] == "idle"
+
+    def test_record_pending_jobs_exposes_queue_fields(self, project):
+        from jrun.models import Job, ResourceConfig
+        job = Job(name="pending-1", command="echo 1", envs={},
+                  resource_config=ResourceConfig(
+                      queue_name="Public-Pool-H20", queue_category="public"))
+        [queued_id] = project.record_pending_jobs("s1", "config.yaml", [job])
+        info = project.load_tracker()["jobs"][queued_id]
+        assert info["queue_name"] == "Public-Pool-H20"
+        assert info["queue_category"] == "public"
+
+    def test_sync_job_info_records_queue(self, project):
+        project.record_single_job("j1", "job")
+        info = project.load_tracker()["jobs"]["j1"]
+        project.sync_job_info("j1", info, {
+            "status": "Running", "queueName": "Public-Pool-H20",
+            "queueCategory": "QUEUE_CATEGORY_IDLE"})
+        stored = project.load_tracker()["jobs"]["j1"]
+        assert stored["queue_name"] == "Public-Pool-H20"
+        assert stored["queue_category"] == "idle"
+
+    def test_sync_job_info_does_not_clobber_queue_with_empty(self, project):
+        project.record_single_job("j1", "job", queue_name="q-1",
+                                  queue_category="public")
+        info = project.load_tracker()["jobs"]["j1"]
+        project.sync_job_info("j1", info, {"status": "Running",
+                                           "queueName": "", "queueCategory": ""})
+        stored = project.load_tracker()["jobs"]["j1"]
+        assert (stored["queue_name"], stored["queue_category"]) == ("q-1", "public")
+
+    def test_job_queue_reads_tracker_entry(self, project):
+        project.record_single_job("j1", "job", queue_name="q-1",
+                                  queue_category="idle")
+        info = project.load_tracker()["jobs"]["j1"]
+        assert job_queue(info) == ("q-1", "idle")
+
+    def test_job_queue_falls_back_to_pending_job_data(self, project):
+        from jrun.models import Job, ResourceConfig
+        job = Job(name="pending-1", command="echo 1", envs={},
+                  resource_config=ResourceConfig(
+                      queue_name="q-2", queue_category="QUEUE_CATEGORY_PUBLIC"))
+        [queued_id] = project.record_pending_jobs("s1", "config.yaml", [job])
+        info = project.load_tracker()["jobs"][queued_id]
+        info.pop("queue_name", None)
+        info.pop("queue_category", None)
+        assert job_queue(info) == ("q-2", "public")
+
+    def test_job_queue_unknown_is_dash(self, project):
+        project.record_single_job("j1", "job")
+        info = project.load_tracker()["jobs"]["j1"]
+        assert job_queue(info) == ("", "-")
 
     def test_find_job_by_name(self, project):
         project.record_single_job("j1", "my-job")

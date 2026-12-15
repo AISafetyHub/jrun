@@ -92,9 +92,9 @@ environment variables: **[`docs/config-reference.md`](docs/config-reference.md)*
 | `jrun template [-f FILE]` | Print or write the annotated config template |
 | `jrun ownership [--tree] [--json]` | Approval items (审批事项) your account may charge public jobs to |
 | `jrun submit CONFIG` | Submit jobs; `--dry-run`, `-y`, `-o/--overwrite`, `-s STATUS`, `--only NAME`, `--json` |
-| `jrun queues [--category C] [--ids]` | Free cards, waiting jobs and the cards they need, per queue, grouped by cluster |
-| `jrun gpu-usage` | Per-job GPU utilization (needs an admin token) |
-| `jrun job status [SEARCH\|JOB\|ID]` | Tracked jobs; `-n N`, `-s STATUS`, `--json` |
+| `jrun queues [--category C] [--ids] [--all]` | Free cards, waiting jobs and the cards they need, per queue, grouped by cluster; shared pools are limited to what your project set can submit to, `--all` lists every pool on the platform (idle rows: TOTAL/FREE `-`, USED = cards idle jobs hold) |
+| `jrun gpu-usage` | Per-job GPU utilization and queue category (needs an admin token); `--category dedicated/public/idle` |
+| `jrun job status [SEARCH\|JOB\|ID]` | Tracked jobs with their queue category; `-n N`, `-s STATUS`, `--queue`, `--json` |
 | `jrun job stop [...]` | Stop a job, a whole search, or all jobs in a status |
 | `jrun job remove [...]` | Stop (if active) + archive + delete config + untrack |
 | `jrun experiment create CONFIG` | Create the config's experiment without submitting |

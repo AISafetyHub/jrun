@@ -2,7 +2,8 @@ import unicodedata
 
 import click
 
-from jrun.project import build_job_url
+from jrun.api import job_queue_category
+from jrun.project import build_job_url, job_queue
 
 
 def display_width(text: str) -> int:
@@ -116,11 +117,14 @@ def hyperlink(url: str, text: str) -> str:
     return f"\033]8;;{url}\033\\{text}\033]8;;\033\\"
 
 
-def print_experiment_job_table(jobs: list[dict], job_urls: dict | None = None):
+def print_experiment_job_table(jobs: list[dict], job_urls: dict | None = None,
+                               kinds: dict | None = None):
     """Print the `jrun experiment jobs` table, mirroring `jrun job status`.
 
-    Columns: NAME / STATUS (colored) / SUBMITTED / QUEUE, then LINK when
-    job_urls contains at least one URL, otherwise the raw job ID column.
+    Columns: NAME / STATUS (colored) / SUBMITTED / QUEUE / CATEGORY, then LINK
+    when job_urls contains at least one URL, otherwise the raw job ID column.
+    ``kinds`` is the queue-id → dedicated/shared map used to resolve the
+    category of rows that do not carry one themselves.
     """
     if not jobs:
         return
@@ -132,6 +136,7 @@ def print_experiment_job_table(jobs: list[dict], job_urls: dict | None = None):
             info.get("status") or "?",
             format_ms_long(info.get("createdTime")),
             info.get("queueName") or "-",
+            job_queue_category(info, kinds),
             info.get("id") or "?",
         )
         for info in jobs
@@ -140,15 +145,18 @@ def print_experiment_job_table(jobs: list[dict], job_urls: dict | None = None):
     status_w = max([display_width(r[1]) for r in rows] + [6]) + 2
     submitted_w = 20  # format_ms_long output is "YYYY-MM-DDTHH:MM:SS"
     queue_w = max([display_width(r[3]) for r in rows] + [5]) + 2
+    category_w = max([display_width(r[4]) for r in rows] + [8]) + 2
 
     header = (f"{pad('NAME', name_w)} {pad('STATUS', status_w)} "
-              f"{pad('SUBMITTED', submitted_w)} {pad('QUEUE', queue_w)}")
+              f"{pad('SUBMITTED', submitted_w)} {pad('QUEUE', queue_w)} "
+              f"{pad('CATEGORY', category_w)}")
     header += " LINK" if has_links else " ID"
     click.echo(header)
     click.echo("-" * display_width(header))
-    for name, status, submitted, queue, job_id in rows:
+    for name, status, submitted, queue, category, job_id in rows:
         line = (f"{pad(name, name_w)} {colored_status(status, status_w)} "
-                f"{pad(submitted, submitted_w)} {pad(queue, queue_w)}")
+                f"{pad(submitted, submitted_w)} {pad(queue, queue_w)} "
+                f"{pad(category, category_w)}")
         if has_links:
             url = job_urls.get(job_id)
             if url:
@@ -168,7 +176,7 @@ class StatusFormatter:
     def hyperlink(url: str, text: str) -> str:
         return hyperlink(url, text)
 
-    def print_job_table(self, jobs: dict):
+    def print_job_table(self, jobs: dict, show_queue: bool = False):
         if not jobs:
             return
 
@@ -177,12 +185,18 @@ class StatusFormatter:
             for jid, info in jobs.items()
         }
         has_links = any(urls.values())
+        queues = {jid: job_queue(info) for jid, info in jobs.items()}
         max_name_len = max(display_width(info['name']) for info in jobs.values())
         max_status_len = max(display_width(info.get('status', '?')) for info in jobs.values())
         name_width = max(max_name_len, 4) + 2
         status_width = max(max_status_len, 6) + 2
+        queue_width = max([display_width(q) for q, _ in queues.values()] + [5]) + 2
+        category_width = max([display_width(c) for _, c in queues.values()] + [8]) + 2
 
-        header = f"{pad('NAME', name_width)} {pad('STATUS', status_width)} {pad('SUBMITTED', 20)}"
+        header = f"{pad('NAME', name_width)} {pad('STATUS', status_width)} "
+        if show_queue:
+            header += f"{pad('QUEUE', queue_width)} "
+        header += f"{pad('CATEGORY', category_width)} {pad('SUBMITTED', 20)}"
         if has_links:
             header += " LINK"
         click.echo(header)
@@ -190,35 +204,51 @@ class StatusFormatter:
 
         for jid, info in jobs.items():
             status = info.get('status', '?')
-            line = f"{pad(info['name'], name_width)} {self.colored_status(status, status_width)} {pad(info.get('submitted_at', ''), 20)}"
+            queue_name, category = queues[jid]
+            line = f"{pad(info['name'], name_width)} {self.colored_status(status, status_width)} "
+            if show_queue:
+                line += f"{pad(queue_name or '-', queue_width)} "
+            line += f"{pad(category, category_width)} {pad(info.get('submitted_at', ''), 20)}"
             url = urls[jid]
             if url:
                 line += f" {self.hyperlink(url, 'url')}"
             click.echo(line)
 
-    def print_summary_table(self, rows: list, job_urls: dict):
+    def print_summary_table(self, rows: list, job_urls: dict, show_queue: bool = False):
         """Print the `jrun job status` overview table.
 
-        rows: list of (name, status_str, submitted_at, job_id, row_type)
-        where row_type is "search" or "job".
+        rows: list of (name, status_str, submitted_at, job_id, row_type,
+        category, queue_name) where row_type is "search" or "job".
         """
         has_links = any(job_urls.get(row[3]) for row in rows if row[3])
         max_name_len = max(display_width(r[0]) for r in rows)
         max_status_len = max(display_width(r[1]) for r in rows)
         name_width = max(max_name_len, 4) + 2
         status_width = max(max_status_len, 6) + 2
+        queue_width = max([display_width(r[6] or "-") for r in rows] + [5]) + 2
+        category_width = max([display_width(r[5]) for r in rows] + [8]) + 2
 
-        header = f"{pad('NAME', name_width)} {pad('STATUS', status_width)} {pad('SUBMITTED', 20)}"
+        header = f"{pad('NAME', name_width)} {pad('STATUS', status_width)} "
+        if show_queue:
+            header += f"{pad('QUEUE', queue_width)} "
+        header += f"{pad('CATEGORY', category_width)} {pad('SUBMITTED', 20)}"
         if has_links:
             header += " LINK"
         click.echo(header)
         click.echo("-" * display_width(header))
 
-        for name, status_str, submitted_at, job_id, row_type in rows:
+        for name, status_str, submitted_at, job_id, row_type, category, queue_name in rows:
+            line = f"{pad(name, name_width)} "
             if row_type == "search":
-                line = f"{pad(name, name_width)} {pad(status_str, status_width)} {pad(submitted_at, 20)}"
+                line += f"{pad(status_str, status_width)} "
+                if show_queue:
+                    line += f"{pad(queue_name or '-', queue_width)} "
+                line += f"{pad(category, category_width)} {pad(submitted_at, 20)}"
             else:
-                line = f"{pad(name, name_width)} {self.colored_status(status_str, status_width)} {pad(submitted_at, 20)}"
+                line += f"{self.colored_status(status_str, status_width)} "
+                if show_queue:
+                    line += f"{pad(queue_name or '-', queue_width)} "
+                line += f"{pad(category, category_width)} {pad(submitted_at, 20)}"
                 if job_id:
                     url = job_urls.get(job_id)
                     if url:

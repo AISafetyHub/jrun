@@ -24,6 +24,10 @@ class JobState:
     # new job. shared-queue/job-count's queueingCount agrees (2026-12-03: it
     # equals the Pending count on every shared pool and ignores Scheduling).
     WAITING = (PENDING,)
+    # Holding cards (or about to): what an idle row of `jrun queues` counts as
+    # used. Scheduling counts as used by decision (2026-12-15), although an
+    # idle Scheduling job may not have its cards yet.
+    HOLDING = (RUNNING, STARTING, SCHEDULING)
 
     NAMES = {
         0: "Pending", 1: "Running", 2: "Succeed", 3: "Failed", 4: "Cancelled",

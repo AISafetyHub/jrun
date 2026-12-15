@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
 
+from jrun.models import queue_category_alias
+
 JRUN_DIR = ".jrun"
 SETTINGS_FILE = "settings.json"
 TRACKER_FILE = "jobs.json"
@@ -88,6 +90,9 @@ class Project:
                     "status": "Submitted",
                     "submitted_at": now,
                 }
+                for key in ("queue_name", "queue_category"):
+                    if j.get(key):
+                        job_entry[key] = j[key]
                 if experiment_id:
                     job_entry["experiment_id"] = experiment_id
                 if experiment_name:
@@ -95,7 +100,9 @@ class Project:
                 tracker["jobs"][j["job_id"]] = job_entry
 
     def record_single_job(self, job_id: str, job_name: str,
-                           experiment_id: str | None = None, experiment_name: str | None = None):
+                           experiment_id: str | None = None, experiment_name: str | None = None,
+                           queue_name: str | None = None,
+                           queue_category: str | None = None):
         with self._locked_tracker() as tracker:
             now = datetime.now().isoformat(timespec="seconds")
             job_entry = {
@@ -105,6 +112,10 @@ class Project:
                 "status": "Submitted",
                 "submitted_at": now,
             }
+            if queue_name:
+                job_entry["queue_name"] = queue_name
+            if queue_category:
+                job_entry["queue_category"] = _queue_alias(queue_category)
             if experiment_id:
                 job_entry["experiment_id"] = experiment_id
             if experiment_name:
@@ -133,9 +144,12 @@ class Project:
                     "submitted_at": now,
                     "remote": remote_url,
                 }
-                for key in ("experiment_id", "experiment_name", "platform"):
+                for key in ("experiment_id", "experiment_name", "platform",
+                            "queue_name"):
                     if e.get(key):
                         job_entry[key] = e[key]
+                if e.get("queue_category"):
+                    job_entry["queue_category"] = _queue_alias(e["queue_category"])
                 tracker["jobs"][e["job_id"]] = job_entry
                 new_ids.append(e["job_id"])
             if search_name is None:
@@ -191,23 +205,35 @@ class Project:
         return job_ids
 
     def update_job_status(self, job_id: str, status: str | None,
-                          platform: dict | None = None):
+                          platform: dict | None = None,
+                          queue_name: str | None = None,
+                          queue_category: str | None = None):
         with self._locked_tracker() as tracker:
-            if job_id in tracker["jobs"]:
+            entry = tracker["jobs"].get(job_id)
+            if entry is not None:
                 if status:
-                    tracker["jobs"][job_id]["status"] = status
+                    entry["status"] = status
                 if platform:
-                    tracker["jobs"][job_id]["platform"] = platform
+                    entry["platform"] = platform
+                if queue_name:
+                    entry["queue_name"] = queue_name
+                if queue_category:
+                    entry["queue_category"] = _queue_alias(queue_category)
 
     def sync_job_info(self, job_id: str, tracked_info: dict, job_info: dict) -> str | None:
         status = job_info.get("status")
         platform = self.extract_platform_ids(job_info)
+        queue_name, queue_category = _job_row_queue(job_info)
         if status:
             tracked_info["status"] = status
         if platform:
             tracked_info["platform"] = platform
-        if status or platform:
-            self.update_job_status(job_id, status, platform)
+        if queue_name:
+            tracked_info["queue_name"] = queue_name
+        if queue_category:
+            tracked_info["queue_category"] = queue_category
+        if status or platform or queue_name or queue_category:
+            self.update_job_status(job_id, status, platform, queue_name, queue_category)
         return status
 
     def record_pending_jobs(self, search_name: str, config_file: str, jobs: list,
@@ -246,6 +272,12 @@ class Project:
                     "submitted_at": now,
                     "job_data": job_dict,
                 }
+                resource_config = job_dict.get("resource_config") or {}
+                if resource_config.get("queue_name"):
+                    job_entry["queue_name"] = resource_config["queue_name"]
+                if resource_config.get("queue_category"):
+                    job_entry["queue_category"] = _queue_alias(
+                        resource_config["queue_category"])
                 old_id = replacement_ids.get(name)
                 if old_id:
                     job_entry["replace_job_id"] = old_id
@@ -352,6 +384,39 @@ class _LockedTracker:
             self._project._save_tracker(self.data)
         self._lock_fd.close()
         return False
+
+
+def _queue_alias(value) -> str:
+    """Short category name (dedicated/public/idle) for a stored value."""
+    if not value:
+        return ""
+    try:
+        return queue_category_alias(str(value))
+    except ValueError:
+        return str(value)
+
+
+def _job_row_queue(job_info: dict) -> tuple[str, str]:
+    """(queue name, category) a job/select row can contribute, "" when absent."""
+    name = job_info.get("queueName") or job_info.get("queue_name") or ""
+    category = job_info.get("queueCategory") or job_info.get("queue_category") or ""
+    return str(name), _queue_alias(category)
+
+
+def job_queue(info: dict) -> tuple[str, str]:
+    """(queue name, queue category) of a tracked job, or ("", "-") when unknown.
+
+    Started jobs carry both keys from submit time; queued jobs additionally
+    keep the whole job document, so fall back to it for entries written
+    before the queue was tracked explicitly.
+    """
+    name = info.get("queue_name") or ""
+    category = info.get("queue_category") or ""
+    if not name or not category:
+        resource_config = ((info.get("job_data") or {}).get("resource_config") or {})
+        name = name or resource_config.get("queue_name") or ""
+        category = category or _queue_alias(resource_config.get("queue_category"))
+    return str(name), category or "-"
 
 
 def build_job_url(job_id: str, platform: dict | None,

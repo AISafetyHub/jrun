@@ -168,6 +168,52 @@ class TestExperimentJobs:
 
     @patch("jrun.commands.experiment.PlatformAPI")
     @patch("jrun.commands.experiment.PlatformClient")
+    def test_category_column(self, mock_platform_cls, mock_api_cls, runner,
+                             tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        mock_platform_cls.return_value.find_experiment.return_value = self.EXP
+        api = mock_api_cls.return_value
+        api.experiment_jobs_all.return_value = [
+            {"id": "j-1", "configName": "train-dedicated", "status": "Running",
+             "createdTime": "1788362902921", "queueId": "ded", "queueName": "ded-q"},
+            {"id": "j-2", "configName": "train-public", "status": "Running",
+             "createdTime": "1788362902920", "queueId": "sh", "queueName": "Public-Pool-H20",
+             "queueCategory": "QUEUE_CATEGORY_PUBLIC"},
+        ]
+        api.queue_kinds.return_value = {"ded": "dedicated", "sh": "shared"}
+
+        result = runner.invoke(cli, ["experiment", "jobs", "my-exp"])
+
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        header = next(line for line in lines if "CATEGORY" in line)
+        start = header.index("CATEGORY")
+        cell = lambda prefix: next(l for l in lines if prefix in l)[start:start + 10].strip()
+        assert cell("train-dedicated") == "dedicated"
+        # The job row's own category wins over the queue-id join.
+        assert cell("train-public") == "public"
+
+    @patch("jrun.commands.experiment.PlatformAPI")
+    @patch("jrun.commands.experiment.PlatformClient")
+    def test_category_dash_when_queue_list_fails(self, mock_platform_cls, mock_api_cls,
+                                                 runner, tmp_path, monkeypatch):
+        from jrun.errors import ApiError
+        monkeypatch.chdir(tmp_path)
+        mock_platform_cls.return_value.find_experiment.return_value = self.EXP
+        api = mock_api_cls.return_value
+        api.experiment_jobs_all.return_value = self.JOBS
+        api.queue_kinds.side_effect = ApiError("queue/select", 403, "forbidden")
+
+        result = runner.invoke(cli, ["experiment", "jobs", "my-exp"])
+
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        header = next(line for line in lines if "CATEGORY" in line)
+        start = header.index("CATEGORY")
+        assert next(l for l in lines if "train-lr0.01" in l)[start:start + 10].strip() == "-"
+
+    @patch("jrun.commands.experiment.PlatformAPI")
+    @patch("jrun.commands.experiment.PlatformClient")
     def test_empty_result(self, mock_platform_cls, mock_api_cls, runner,
                           tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)

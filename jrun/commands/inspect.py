@@ -2,7 +2,8 @@
 
 import click
 
-from jrun.api import PlatformAPI, queue_location_info, shared_waiting_ahead
+from jrun.api import (PlatformAPI, idle_pool_resources, job_queue_category,
+                      queue_location_info, shared_waiting_ahead)
 from jrun.errors import ApiError
 from jrun.jiuding.enums import blocks_on_waiting
 from jrun.formatter import (display_width, format_ms, pad, pct, rpad,
@@ -20,10 +21,13 @@ def register(cli):
 @click.option("--projset-id", default=None,
               help="Project set ID (default: all / first joined project set)")
 @click.option("--ids", is_flag=True, help="Also show queue/cluster/zone IDs")
+@click.option("--all", "show_all", is_flag=True,
+              help="List every shared pool on the platform, including pools this "
+                   "project set cannot submit to")
 @click.option("--category", type=click.Choice(["dedicated", "public", "idle"]),
               multiple=True, help="Queue category filter (default: all categories)")
 @click.option("--json", "as_json", is_flag=True, help="Print the queues as JSON")
-def queues(proj_id, projset_id, ids, category, as_json):
+def queues(proj_id, projset_id, ids, show_all, category, as_json):
     """List dedicated, public, and idle queues with free card counts."""
     api = PlatformAPI()
     try:
@@ -36,7 +40,7 @@ def queues(proj_id, projset_id, ids, category, as_json):
                 continue
             queue_list.extend(api.list_shared_queues(
                 proj_id=proj_id, projset_id=projset_id,
-                queue_category=shared_category,
+                queue_category=shared_category, all_pools=show_all,
             ))
         shared_counts = {}
         shared_limits = {}
@@ -60,11 +64,12 @@ def queues(proj_id, projset_id, ids, category, as_json):
                 # Counts/limits are decorative; the queue list still prints.
                 pass
         waiting, waiting_cards = _waiting_stats(api, queue_list, wanted, proj_id, projset_id)
+        idle_used = _idle_used(api, queue_list)
     except ApiError as e:
         fail(e)
     if as_json:
         echo_json({"queues": [_queue_json(q, shared_counts, shared_limits,
-                                         waiting, waiting_cards)
+                                         waiting, waiting_cards, idle_used)
                               for q in queue_list]})
         return
     if not queue_list:
@@ -77,11 +82,23 @@ def queues(proj_id, projset_id, ids, category, as_json):
         cluster = location["region_name"] or "unknown"
         groups.setdefault(cluster, []).append((queue, location))
 
+    # Text columns grow to their longest cell (CJK-aware), so a long model or
+    # cluster name never pushes the numbers out from under their headers.
+    resources_of = {id(q): _resources(q, loc, idle_used) or
+                    [{"model": "-", "total": "-", "used": "-", "free": "-"}]
+                    for rows in groups.values() for q, loc in rows}
+    every = [(q, loc) for rows in groups.values() for q, loc in rows]
+    w_queue = max([40] + [display_width(q.get("name", "")) for q, _ in every])
+    w_cluster = max([16] + [display_width(loc["region_name"] or "") for _, loc in every])
+    w_zone = max([12] + [display_width(loc["zone_name"] or "") for _, loc in every])
+    w_model = max([24] + [display_width(r["model"]) for q, _ in every
+                          for r in resources_of[id(q)]])
+
     for cluster, rows in groups.items():
         click.echo(f"\nCluster: {cluster}")
         header = ("  " + " ".join((
-            pad("CATEGORY", 12), pad("QUEUE", 40), pad("CLUSTER", 16),
-            pad("ZONE", 12), pad("MODEL", 24), rpad("TOTAL", 6),
+            pad("CATEGORY", 12), pad("QUEUE", w_queue), pad("CLUSTER", w_cluster),
+            pad("ZONE", w_zone), pad("MODEL", w_model), rpad("TOTAL", 6),
             rpad("USED", 6), rpad("FREE", 6), rpad("RUN/LIMIT", 10),
             rpad("WAITING", 8), rpad("WAIT_CARDS", 11),
         )))
@@ -90,9 +107,7 @@ def queues(proj_id, projset_id, ids, category, as_json):
         click.echo(header)
         click.echo("  " + "-" * (display_width(header) - 2))
         for queue, location in rows:
-            resources = PlatformAPI.queue_free_resources(queue)
-            if not resources:
-                resources = [{"model": "-", "total": "-", "used": "-", "free": "-"}]
+            resources = resources_of[id(queue)]
             for i, r in enumerate(resources):
                 name = queue.get("name", "") if i == 0 else ""
                 category_name = (location.get("queue_category") or queue.get("queueCategory", "")
@@ -107,10 +122,12 @@ def queues(proj_id, projset_id, ids, category, as_json):
                 else:
                     run_limit = "-"
                 line = ("  " + " ".join((
-                    pad(category_name, 12), pad(name, 40),
-                    pad(location['region_name'], 16), pad(location['zone_name'], 12),
-                    pad(r['model'], 24), rpad(r['total'], 6),
-                    rpad(r['used'], 6), rpad(r['free'], 6), rpad(run_limit, 10),
+                    pad(category_name, 12), pad(name, w_queue),
+                    pad(location['region_name'], w_cluster),
+                    pad(location['zone_name'], w_zone),
+                    pad(r['model'], w_model), rpad(_cell(r['total']), 6),
+                    rpad(_cell(r['used']), 6), rpad(_cell(r['free']), 6),
+                    rpad(run_limit, 10),
                     rpad(waiting.get((category_name, location.get("queue_id")), "-")
                          if i == 0 else "", 8),
                     rpad(waiting_cards.get((category_name, location.get("queue_id")), "-")
@@ -127,8 +144,37 @@ def _category_name(queue: dict, location: dict) -> str:
             or "dedicated").replace("QUEUE_CATEGORY_", "").lower()
 
 
+def _cell(value) -> str:
+    """Table cell for a card count; None (unknown) prints as "-"."""
+    return "-" if value is None else str(value)
+
+
+def _idle_used(api: PlatformAPI, queue_list: list[dict]) -> dict | None:
+    """Cards held by idle jobs per idle-listed pool; None when the read failed."""
+    queue_ids = [queue_location_info(q)["queue_id"] for q in queue_list
+                 if _category_name(q, queue_location_info(q)) == "idle"]
+    if not queue_ids:
+        return {}
+    try:
+        return api.shared_idle_used_cards(queue_ids)
+    except ApiError:
+        return None  # decorative like WAITING: USED prints "-"
+
+
+def _resources(queue: dict, location: dict, idle_used: dict | None) -> list[dict]:
+    """Cards per model of one row; idle rows show only what idle jobs hold.
+
+    Idle jobs may run on any card of the physical cluster, which no endpoint
+    reports, so an idle row has no total or free (see docs/platform-api.md).
+    """
+    if _category_name(queue, location) != "idle":
+        return PlatformAPI.queue_free_resources(queue)
+    used = None if idle_used is None else idle_used.get(location.get("queue_id"), 0)
+    return idle_pool_resources(queue, used)
+
+
 def _queue_json(queue: dict, shared_counts: dict, shared_limits: dict, waiting: dict,
-                waiting_cards: dict) -> dict:
+                waiting_cards: dict, idle_used: dict | None = None) -> dict:
     """One `queues --json` row: location, cards per model, RUN/LIMIT, waiting."""
     location = queue_location_info(queue)
     category = _category_name(queue, location)
@@ -147,7 +193,7 @@ def _queue_json(queue: dict, shared_counts: dict, shared_limits: dict, waiting: 
         "projset_id": location.get("projset_id"),
         "project_name": location.get("project_name"),
         "proj_id": location.get("proj_id"),
-        "resources": PlatformAPI.queue_free_resources(queue),
+        "resources": _resources(queue, location, idle_used),
         "running": count_row.get("runningCount") if count_row else None,
         "limit": shared_limits.get(category, {}).get(limit_key) if category != "dedicated" else None,
         "waiting": waiting.get(key),
@@ -173,7 +219,7 @@ def _waiting_stats(api: PlatformAPI, queue_list: list[dict], wanted: set,
         if not blocks_on_waiting(queue.get("scheduleStrategy")):
             continue
         try:
-            jobs = api.queue_waiting_jobs(
+            jobs = api.dedicated_waiting_jobs(
                 location["queue_id"], proj_id=queue.get("projId") or proj_id,
                 projset_id=queue.get("projsetId") or projset_id)
         except ApiError:
@@ -222,13 +268,15 @@ def _cards(jobs: list[dict]) -> int:
 @click.option("--all", "show_all", is_flag=True, help="Include jobs of any status")
 @click.option("--gpu-only/--include-cpu", default=True,
               help="Only show jobs occupying GPUs (default), or include CPU-only jobs")
+@click.option("--category", type=click.Choice(["dedicated", "public", "idle"]),
+              multiple=True, help="Queue category filter (default: all categories)")
 @click.option("--sort", "sort_by",
               type=click.Choice(["time", "gpus", "gpu", "gmem", "cpu", "mem", "owner"]),
               default="time", help="Sort by: start time, GPU count, utilization, owner")
 @click.option("--asc", is_flag=True, help="Sort ascending (default: descending)")
 @click.option("-n", "max_rows", default=50, help="Max rows to show")
 def gpu_usage(proj_id, projset_id, cluster_id, zone_id, owner, status, show_all,
-              gpu_only, sort_by, asc, max_rows):
+              gpu_only, category, sort_by, asc, max_rows):
     """Show GPU utilization of jobs across the cluster (requires admin token)."""
     api = PlatformAPI()
     try:
@@ -250,22 +298,41 @@ def gpu_usage(proj_id, projset_id, cluster_id, zone_id, owner, status, show_all,
         click.echo("No matching jobs.")
         return
 
+    # One queue listing resolves every row's category.  Without --category a
+    # failed lookup only costs the column (it prints "-"); with it the filter
+    # cannot be honoured, so report the failure instead of an empty table.
+    try:
+        kinds = api.queue_kinds(proj_id=proj_id, projset_id=projset_id)
+    except ApiError as e:
+        if category:
+            fail(e)
+        kinds = {}
+    if category:
+        wanted_categories = set(category)
+        items = [i for i in items
+                 if job_queue_category(i, kinds) in wanted_categories]
+        if not items:
+            click.echo("No matching jobs.")
+            return
+
     items.sort(key=snapshot_sort_key(sort_by), reverse=not asc)
     items = items[:max_rows]
 
     header = " ".join((
-        pad("JOB", 10), pad("CREATOR", 12), pad("QUEUE", 34), pad("CLUSTER", 12),
-        pad("STATUS", 10), rpad("GPUS", 5), rpad("GPU%", 7),
+        pad("JOB", 10), pad("CREATOR", 12), pad("QUEUE", 34), pad("CATEGORY", 10),
+        pad("CLUSTER", 12), pad("STATUS", 10), rpad("GPUS", 5), rpad("GPU%", 7),
         rpad("GMEM%", 7), rpad("CPU%", 7), rpad("MEM%", 7), "STARTED",
     ))
     click.echo(header)
     click.echo("-" * display_width(header))
     for item in items:
-        creator = (item.get("creatorName") or item.get("ownerName") or "")[:12]
-        cluster = item.get("clusterDisplayName") or item.get("clusterName", "")
+        creator = truncate(item.get("creatorName") or item.get("ownerName") or "", 12)
+        cluster = truncate(item.get("clusterDisplayName") or item.get("clusterName", ""), 12)
         click.echo(" ".join((
             pad(item.get('jobId', '')[:8], 10), pad(creator, 12),
-            pad(truncate(item.get('queueName', ''), 34), 34), pad(cluster, 12),
+            pad(truncate(item.get('queueName', ''), 34), 34),
+            pad(job_queue_category(item, kinds), 10),
+            pad(cluster, 12),
             pad(item.get('stateName', ''), 10), rpad(item.get('acceleratorReq', 0), 5),
             rpad(pct(item.get('acceleratorUtil')), 7),
             rpad(pct(item.get('fbmemUtil')), 7), rpad(pct(item.get('cpuUtil')), 7),

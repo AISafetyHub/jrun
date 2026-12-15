@@ -136,7 +136,7 @@ def _dedicated_waiting(api: PlatformAPI, queue: dict,
         return None, None
     if queue_id not in cache:
         try:
-            jobs = api.queue_waiting_jobs(
+            jobs = api.dedicated_waiting_jobs(
                 queue_id, proj_id=queue.get("projId") or None,
                 projset_id=queue.get("projsetId") or None)
             cache[queue_id] = (len(jobs),
@@ -253,9 +253,9 @@ def _blocked(category: str, waiting: int | None, waiting_cards: int | None,
     jobs ask for no more cards than are free. When the card sum is unknown the
     job count alone decides, as before.
 
-    Idle is judged on the waiting cards alone: idle jobs only run when the pool
-    is idle, and the platform's used-card figure does not count idle usage, so
-    the free-card count is not a usable signal there (see docs/platform-api.md).
+    Idle is judged on the idle cards waiting alone: idle jobs may be scheduled
+    on any card of the physical cluster, not just the public quota's free
+    cards, and only idle jobs queue ahead of them (see docs/platform-api.md).
     """
     if not waiting:
         return False
@@ -272,7 +272,7 @@ def _available(cand: Candidate, free: dict) -> float:
 def _starts_now(cand: Candidate, cards: int, free: dict) -> bool:
     """Whether this candidate can start the job right away."""
     if cand.category == IDLE:
-        return not cand.waiting_cards  # free cards are not trustworthy for idle
+        return not cand.waiting_cards  # idle is not bounded by the public free cards
     return _available(cand, free) >= cards
 
 
@@ -280,7 +280,8 @@ def _options(request: _Request, free: dict):
     """Sorted (category_rank, choice_rank, candidate, model, count, cards) tuples.
 
     Order: category preference, pair preference, most free cards, queue name.
-    Candidates whose total capacity is below the job's cards are dropped.
+    Candidates whose total capacity is below the job's cards are dropped,
+    except idle ones: the public quota total does not bound idle jobs.
     """
     options = []
     for cat_rank, category in enumerate(request.target.categories):
@@ -289,7 +290,7 @@ def _options(request: _Request, free: dict):
             for cand in request.candidates:
                 if cand.category != category or cand.model.lower() != str(model).lower():
                     continue
-                if cand.total < cards:
+                if cand.category != IDLE and cand.total < cards:
                     continue  # can never run there
                 options.append((cat_rank, choice_rank, cand, cand.model, count, cards))
     options.sort(key=lambda o: (o[0], o[1], -_available(o[2], free), o[2].queue_name))
@@ -332,7 +333,10 @@ def plan_placement(requests: list[_Request], free: dict, budgets: dict) -> Place
             if cand.blocked:
                 continue  # FIFO queue with jobs ahead: would not start now
             if _starts_now(cand, cards, free) and has_slot(cand):
-                free[cand.pool_key] = free.get(cand.pool_key, 0) - cards
+                if cand.category != IDLE:
+                    # Idle runs outside the public quota: leave its free cards
+                    # to the public jobs of this batch.
+                    free[cand.pool_key] = free.get(cand.pool_key, 0) - cards
                 take_slot(cand)
                 chosen[request.job.name] = Assignment(request.job, cand, model, count,
                                                       cards, START)

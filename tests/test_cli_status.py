@@ -43,6 +43,74 @@ class TestStatus:
         assert "my-job" in result.output
 
     @patch("jrun.commands.status.PlatformClient")
+    def test_status_shows_category_and_opt_in_queue(self, mock_platform_cls, runner,
+                                                    project_dir, monkeypatch):
+        monkeypatch.chdir(project_dir)
+        tracker = {
+            "searches": {},
+            "jobs": {
+                "j1": {"name": "my-job", "search_name": None, "params": {},
+                       "status": "Succeed", "submitted_at": "2024-01-01T00:00:00",
+                       "queue_name": "Public-Pool-H20", "queue_category": "idle",
+                       "platform": PLATFORM_CONTEXT},
+            },
+        }
+        (project_dir / ".jrun" / "jobs.json").write_text(json.dumps(tracker))
+
+        result = runner.invoke(cli, ["job", "status"])
+        assert result.exit_code == 0
+        assert "CATEGORY" in result.output
+        assert "idle" in result.output
+        assert "Public-Pool-H20" not in result.output  # the queue name is opt-in
+
+        result = runner.invoke(cli, ["job", "status", "--queue"])
+        assert result.exit_code == 0, result.output
+        assert "QUEUE" in result.output and "CATEGORY" in result.output
+        assert "Public-Pool-H20" in result.output
+
+    @patch("jrun.commands.status.PlatformClient")
+    def test_status_search_summarizes_the_categories(self, mock_platform_cls, runner,
+                                                     project_dir, monkeypatch):
+        monkeypatch.chdir(project_dir)
+        tracker = {
+            "searches": {
+                "auto_eval": {"config_file": "s.yaml",
+                              "submitted_at": "2024-01-01T00:00:00",
+                              "job_ids": ["j1", "j2"]},
+            },
+            "jobs": {
+                "j1": {"name": "t-1", "search_name": "auto_eval", "params": {},
+                       "status": "Succeed", "submitted_at": "2024-01-01T00:00:00",
+                       "queue_category": "public", "platform": PLATFORM_CONTEXT},
+                "j2": {"name": "t-2", "search_name": "auto_eval", "params": {},
+                       "status": "Running", "submitted_at": "2024-01-01T00:01:00",
+                       "queue_category": "idle", "platform": PLATFORM_CONTEXT},
+            },
+        }
+        (project_dir / ".jrun" / "jobs.json").write_text(json.dumps(tracker))
+        result = runner.invoke(cli, ["job", "status"])
+        assert result.exit_code == 0, result.output
+        assert "public,idle" in result.output
+
+    def test_status_json_includes_queue_fields(self, runner, project_dir, monkeypatch):
+        monkeypatch.chdir(project_dir)
+        tracker = {
+            "searches": {},
+            "jobs": {
+                "j1": {"name": "my-job", "search_name": None, "params": {},
+                       "status": "Succeed", "submitted_at": "2024-01-01T00:00:00",
+                       "queue_name": "q-1", "queue_category": "public",
+                       "platform": PLATFORM_CONTEXT},
+            },
+        }
+        (project_dir / ".jrun" / "jobs.json").write_text(json.dumps(tracker))
+        result = runner.invoke(cli, ["job", "status", "--json"])
+        assert result.exit_code == 0, result.output
+        row = json.loads(result.output)["jobs"][0]
+        assert row["queue_name"] == "q-1"
+        assert row["queue_category"] == "public"
+
+    @patch("jrun.commands.status.PlatformClient")
     def test_status_skips_refresh_for_terminal_jobs(self, mock_platform_cls, runner, project_dir, monkeypatch):
         monkeypatch.chdir(project_dir)
         tracker = {

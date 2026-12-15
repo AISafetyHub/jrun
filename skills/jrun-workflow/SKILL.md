@@ -86,6 +86,7 @@ jrun experiment jobs <experiment-name-or-id>   # platform-side jobs under one ex
 jrun queues
 jrun queues --category public                  # dedicated/public/idle, repeatable
 jrun queues --ids
+jrun queues --all                             # every shared pool, incl. ones this project set cannot use
 ```
 
 `jrun queues` lists each shared pool under both `public` and `idle` (same pool,
@@ -93,7 +94,11 @@ different submission mode and RUN/LIMIT). With `queue_name: auto` there is no
 need to choose a queue from this list first; use it to explain a placement
 (compare the FREE, RUN/LIMIT, and WAITING columns). WAITING counts jobs
 already queued ahead of a new one; a queue with free cards but WAITING > 0
-will not start a new job right away (FIFO scheduling). `--proj-id`/`--projset-id` on
+will not start a new job right away (FIFO scheduling). On dedicated queues,
+preemptible `priority: low` jobs are left out of USED, FREE, and WAITING. Idle rows show TOTAL
+and FREE as `-` (idle jobs may use any card of the cluster, whose size the
+platform does not report); their USED is the cards idle jobs hold and their
+WAITING counts waiting idle jobs only. `--proj-id`/`--projset-id` on
 `queues`, `gpu-usage`, `experiment jobs`, and `experiment delete` default to no
 project and an auto-detected joined project set.
 
@@ -311,11 +316,18 @@ jrun job status <search-name-or-job-name-or-id>
 jrun job status -s Running
 jrun job status <search-name> -s Failed -s Stopped
 jrun job status -n 0          # all entries (default shows 10)
+jrun job status --queue       # also show the queue name, not just its category
 ```
+
+The CATEGORY column says which pool a job uses (`dedicated` / `public` /
+`idle`, `shared` when a shared pool's mode cannot be told). Ask for `--queue`
+when the user needs the exact queue name, and prefer the default when a long
+table would be hard to read.
 
 Use `jrun gpu-usage` only when cluster utilization is requested and the user
 has the required administrator access. Apply cluster, zone, owner, status,
-`--all`, `--include-cpu`, sort, and row-limit options only as needed.
+`--category`, `--all`, `--include-cpu`, sort, and row-limit options only as
+needed.
 
 Before stopping, refresh status, show the exact target, and ask for
 confirmation:

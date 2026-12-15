@@ -281,13 +281,16 @@ Placement rules (computed at submit time for the jobs being submitted):
 Jobs waiting ahead: under FIFO scheduling nothing starts behind a waiting job,
 so a queue with free cards and waiting jobs cannot start a new one. Dedicated
 queues count as FIFO unless their schedule strategy is Traverse (Smart counts
-as FIFO); shared pools are FIFO, where public jobs wait behind waiting public
-jobs and idle jobs behind waiting public + idle jobs (all project sets). An
+as FIFO), and their preemptible `priority: low` jobs neither block the queue
+nor count toward its USED/FREE; shared pools are FIFO per mode: public jobs wait behind waiting
+public jobs and idle jobs behind waiting idle jobs only (all project sets). Idle
+jobs may run on any free card of the physical cluster, so idle candidates ignore
+free cards and the public quota total and only check waiting idle jobs. An
 unreadable count falls back to free cards only. See the WAITING column of
 `jrun queues`; the placement preview prints `N waiting ahead`.
 
-Public and idle list the same physical pools: free cards are counted once,
-submit slots per queue and mode. Model names match exactly (case-insensitive). Location
+Public free cards are only used by public jobs (idle jobs do not consume
+them); submit slots are per queue and mode. Model names match exactly (case-insensitive). Location
 names filter the candidate queues. Roles of an auto job must not override
 `accelerator_model`/`accelerator_count`. `--dry-run` prints the placement table
 using read-only platform queries; the real submit recomputes it.

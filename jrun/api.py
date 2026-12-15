@@ -15,8 +15,13 @@ from jrun.jiuding.rest import (  # noqa: F401  (re-exported for callers/tests)
     QUEUE_SELECT_PATH, USERINFO_PATH,
     JiudingRest, compute_signature, new_request_id, paginate, paging, save_auth,
 )
-from jrun.models import (SHARED_CATEGORIES, mount_entries_rest,
-                         normalize_queue_category)
+from jrun.models import (CATEGORY_PRIORITY, SHARED_CATEGORIES, mount_entries_rest,
+                         normalize_queue_category, queue_category_alias)
+
+# On a dedicated queue a ``low`` job is preemptible: its cards do not count
+# toward the queue's usage and, while Pending, it does not block the jobs
+# behind it (confirmed with the platform team 2026-12-15).
+PREEMPTIBLE_PRIORITY = "low"
 
 
 class PlatformAPI(JiudingRest):
@@ -358,12 +363,37 @@ class PlatformAPI(JiudingRest):
     def list_shared_queues(self, proj_id: str | None = None,
                            projset_id: str | None = None,
                            queue_category: str | None = None,
-                           page_size: int = 100) -> list[dict]:
+                           page_size: int = 100,
+                           all_pools: bool = False) -> list[dict]:
         """List public/idle shared queues visible to a project set.
 
         The platform exposes one shared-pool list; ``queue_category`` is a
         submission mode and is attached to each normalized row for callers.
+
+        Without ``projset_id`` the platform returns every pool, including the
+        ones whose ``visibleProjsets`` exclude this account (verified
+        2026-12-15: 19 unscoped vs 8 for the account's only projset). Like
+        ``list_queues``, each joined projset is queried instead and the rows
+        are merged by queue ID; an account without a joined projset falls back
+        to the unscoped list. ``all_pools`` skips that scoping and returns the
+        platform's whole list (``jrun queues --all``), ignoring ``projset_id``
+        for this listing: a scoped request only returns the pools that project
+        set can submit to.
         """
+        if all_pools:
+            projset_id = None
+        elif not projset_id:
+            projsets = self.list_joined_projsets()
+            if projsets:
+                merged: dict = {}
+                for ps in projsets:
+                    for queue in self.list_shared_queues(
+                            proj_id=proj_id, projset_id=ps.get("id"),
+                            queue_category=queue_category,
+                            page_size=page_size):
+                        key = queue.get("queueId") or queue.get("id") or id(queue)
+                        merged.setdefault(key, queue)
+                return list(merged.values())
         body: dict = {
             "paging": {"order": "", "page": 1, "pageSize": page_size,
                        "sort": "", "total": 0},
@@ -387,6 +417,27 @@ class PlatformAPI(JiudingRest):
                     normalized["queueCategory"] = normalize_queue_category(queue_category)
             result.append(normalized)
         return result
+
+    def queue_kinds(self, proj_id: str | None = None,
+                    projset_id: str | None = None) -> dict[str, str]:
+        """Map queue ID to "dedicated" or "shared".
+
+        Shared pools are listed once and serve both the public and the idle
+        submission mode, so a queue ID alone cannot name the mode; combine
+        this with the job row (see ``job_queue_category``).  Failures
+        propagate: callers decide whether to degrade to "-".
+        """
+        kinds: dict[str, str] = {}
+        for queue in self.list_queues(proj_id=proj_id, projset_id=projset_id):
+            queue_id = queue_location_info(queue)["queue_id"]
+            if queue_id:
+                kinds[queue_id] = "dedicated"
+        for queue in self.list_shared_queues(proj_id=proj_id,
+                                             projset_id=projset_id):
+            queue_id = queue_location_info(queue)["queue_id"]
+            if queue_id:
+                kinds[queue_id] = "shared"
+        return kinds
 
     def list_shared_queue_job_counts(self, proj_id: str | None = None,
                                      projset_id: str | None = None,
@@ -458,10 +509,10 @@ class PlatformAPI(JiudingRest):
         except (TypeError, ValueError):
             return len(data.get("jobInfos") or [])
 
-    def queue_waiting_jobs(self, queue_id: str, proj_id: str | None = None,
-                           projset_id: str | None = None,
-                           page_size: int = 100) -> list[dict]:
-        """Pending jobs waiting in one queue, with their card requests.
+    def queue_jobs(self, queue_id: str, states=JobState.WAITING,
+                   proj_id: str | None = None, projset_id: str | None = None,
+                   page_size: int = 100) -> list[dict]:
+        """Jobs in one queue in the given states, with their card requests.
 
         job/select ignores a ``queueCategory`` filter (verified 2026-12-03), so
         rows of every mode come back and the caller splits them.
@@ -471,12 +522,44 @@ class PlatformAPI(JiudingRest):
                 "paging": {"page": page, "pageSize": page_size, "sort": "", "order": ""},
                 "queueId": queue_id,
                 "experimentType": 1,
-                "job_state": list(JobState.WAITING),
+                "job_state": list(states),
             }
             data = self.job_select(body, proj_id=proj_id, projset_id=projset_id)
             return data.get("jobInfos") or []
 
         return paginate(fetch, page_size=page_size)
+
+    def queue_waiting_jobs(self, queue_id: str, proj_id: str | None = None,
+                           projset_id: str | None = None,
+                           page_size: int = 100) -> list[dict]:
+        """Pending jobs waiting in one queue (see ``queue_jobs``)."""
+        return self.queue_jobs(queue_id, JobState.WAITING, proj_id=proj_id,
+                               projset_id=projset_id, page_size=page_size)
+
+    def dedicated_waiting_jobs(self, queue_id: str, proj_id: str | None = None,
+                               projset_id: str | None = None) -> list[dict]:
+        """Pending jobs that block a dedicated queue: preemptible ``low`` jobs
+        do not hold back the jobs submitted after them, so they are dropped."""
+        return [job for job in self.queue_waiting_jobs(queue_id, proj_id=proj_id,
+                                                       projset_id=projset_id)
+                if (job.get("priority") or "") != PREEMPTIBLE_PRIORITY]
+
+    def shared_idle_used_cards(self, queue_ids) -> dict:
+        """Cards idle jobs hold on each shared pool: ``{queue_id: cards}``.
+
+        The pool's ``used.acceleratorCount`` leaves idle jobs out, so this sums
+        ``totalAcceleratorCount`` of the pool's Running/Starting/Scheduling
+        (``JobState.HOLDING``) rows whose own ``queueCategory`` is idle. Like
+        ``shared_waiting_cards`` the rows are read without a projset context,
+        i.e. across all project sets.
+        """
+        used = {}
+        for queue_id in dict.fromkeys(q for q in queue_ids if q):
+            used[queue_id] = sum(
+                int(job.get("totalAcceleratorCount") or 0)
+                for job in self.queue_jobs(queue_id, JobState.HOLDING)
+                if (job.get("queueCategory") or "") == "QUEUE_CATEGORY_IDLE")
+        return used
 
     def shared_waiting_cards(self, counts: dict | None = None) -> dict:
         """Cards the waiting jobs on each shared pool are asking for.
@@ -855,13 +938,15 @@ class PlatformAPI(JiudingRest):
                 "used": used_count,
                 "free": total - used_count,
             }]
+        # Dedicated queues: per-priority maps. ``low`` jobs are preemptible and
+        # do not count toward the queue's usage (see docs/platform-api.md).
         computing = (queue.get("usedQuota") or {}).get("computing") or {}
         rows = []
         for model, quota in computing.items():
             if model in ("cpu", "memory"):
                 continue
             total = _sum_priorities(quota.get("total"))
-            used = _sum_priorities(quota.get("used"))
+            used = _sum_priorities(quota.get("used"), skip=(PREEMPTIBLE_PRIORITY,))
             rows.append({
                 "model": model,
                 "total": total,
@@ -869,6 +954,18 @@ class PlatformAPI(JiudingRest):
                 "free": total - used,
             })
         return rows
+
+
+def idle_pool_resources(queue: dict, used_cards: int | None) -> list[dict]:
+    """Card figures of a shared pool as seen by idle mode.
+
+    Idle jobs may be scheduled on any card of the physical cluster, and no
+    endpoint reports that capacity, so total and free are unknown (None);
+    ``used`` is what idle jobs hold (``PlatformAPI.shared_idle_used_cards``,
+    None when that read failed).
+    """
+    return [{"model": r["model"], "total": None, "used": used_cards, "free": None}
+            for r in PlatformAPI.queue_free_resources(queue)]
 
 
 OWNERSHIP_LEVELS = ("department", "special", "module", "item")
@@ -935,6 +1032,36 @@ def format_ownership_items(items: list[dict], limit: int = 20) -> str:
     return "; ".join(shown)
 
 
+_SHARED_PRIORITY_CATEGORY = {priority: queue_category_alias(category)
+                             for category, priority in CATEGORY_PRIORITY.items()}
+
+
+def job_queue_category(row: dict, kinds: dict[str, str] | None = None) -> str:
+    """Queue category of a job row: dedicated, public, idle, "shared" or "-".
+
+    A job row may carry ``queueCategory`` itself (job/select echoes it for
+    shared-pool jobs).  Otherwise the queue is matched against
+    ``PlatformAPI.queue_kinds``: a dedicated queue is dedicated, while a
+    shared pool serves both submission modes and is told apart by the job's
+    priority, which the platform pins per mode (public high, idle low).
+    "shared" means a shared pool whose mode cannot be told, "-" that the
+    queue is not visible to this account.
+    """
+    explicit = row.get("queueCategory")
+    if explicit:
+        try:
+            return queue_category_alias(explicit)
+        except ValueError:
+            pass  # an unknown enum name: fall back to the queue/priority rule
+    kind = (kinds or {}).get(row.get("queueId") or "")
+    if kind == "dedicated":
+        return "dedicated"
+    if kind == "shared":
+        priority = str(row.get("priority") or "").lower()
+        return _SHARED_PRIORITY_CATEGORY.get(priority, "shared")
+    return "-"
+
+
 def queue_location_info(queue: dict) -> dict:
     """Extract submission-relevant location fields from a queue/select row."""
     region_name = (
@@ -985,17 +1112,15 @@ def queue_location_info(queue: dict) -> dict:
 def shared_waiting_ahead(counts: dict | None, category: str, queue_id) -> int | None:
     """Jobs waiting ahead of a new public/idle job on one shared pool.
 
-    ``counts`` comes from ``PlatformAPI.shared_waiting_counts`` (None =
-    unknown). Shared pools are FIFO; public jobs (priority high) only queue
-    behind public ones, idle jobs (low) behind both.
+    ``counts`` comes from ``PlatformAPI.shared_waiting_counts`` (or the cards
+    of ``shared_waiting_cards``; None = unknown). Each mode only waits behind
+    its own mode: public jobs queue on the public quota, while idle jobs may
+    be scheduled on any card of the physical cluster, so waiting public jobs
+    do not hold them up (confirmed with the platform team, 2026-12-15).
     """
     if counts is None:
         return None
-    category = normalize_queue_category(category)
-    waiting = counts.get(("QUEUE_CATEGORY_PUBLIC", queue_id), 0)
-    if category == "QUEUE_CATEGORY_IDLE":
-        waiting += counts.get(("QUEUE_CATEGORY_IDLE", queue_id), 0)
-    return waiting
+    return counts.get((normalize_queue_category(category), queue_id), 0)
 
 
 def filter_queues(queues: list[dict], project_set_name: str | None = None,
@@ -1062,5 +1187,6 @@ def _queue_zone_names(queue: dict) -> set[str]:
     return names
 
 
-def _sum_priorities(priority_map: dict | None) -> float:
-    return sum(v for v in (priority_map or {}).values() if isinstance(v, (int, float)))
+def _sum_priorities(priority_map: dict | None, skip=()) -> float:
+    return sum(v for k, v in (priority_map or {}).items()
+               if k not in skip and isinstance(v, (int, float)))

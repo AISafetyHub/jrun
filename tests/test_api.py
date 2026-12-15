@@ -6,12 +6,15 @@ import pytest
 from jrun.api import (
     PlatformAPI,
     filter_queues,
+    idle_pool_resources,
+    job_queue_category,
     queue_location_info,
     save_auth,
     shared_waiting_ahead,
     with_project_context,
 )
 from jrun.errors import ApiError
+from jrun.jiuding.enums import JobState
 from tests.http_fakes import FakeOpener, make_http_error
 
 
@@ -154,19 +157,42 @@ class TestQueueFreeResources:
         rows = PlatformAPI.queue_free_resources(SAMPLE_QUEUE)
         assert rows == [{"model": "J1_ADV_H1-SXM4-80GB", "total": 8, "used": 0, "free": 8}]
 
-    def test_used_summed_across_priorities(self):
+    def test_used_summed_across_quota_priorities(self):
         queue = {
             "usedQuota": {
                 "computing": {
                     "A100": {
                         "total": {"high": 8, "medium": 8},
-                        "used": {"high": 3, "low": 1},
+                        "used": {"high": 3, "medium": 2},
                     },
                 }
             }
         }
         rows = PlatformAPI.queue_free_resources(queue)
-        assert rows == [{"model": "A100", "total": 16, "used": 4, "free": 12}]
+        assert rows == [{"model": "A100", "total": 16, "used": 5, "free": 11}]
+
+    def test_preemptible_low_usage_is_not_counted(self):
+        # Seen on a real dedicated queue (2026-12-15): low jobs are preemptible
+        # and have no quota, so counting them gave TOTAL 56 / USED 57 / FREE -1.
+        queue = {
+            "usedQuota": {
+                "computing": {
+                    "NVIDIA_A100-SXM4-40GB": {
+                        "total": {"high": 56, "medium": 0},
+                        "used": {"high": 53, "low": 4},
+                    },
+                }
+            }
+        }
+        rows = PlatformAPI.queue_free_resources(queue)
+        assert rows == [{"model": "NVIDIA_A100-SXM4-40GB",
+                         "total": 56, "used": 53, "free": 3}]
+
+    def test_over_quota_within_counted_priorities_stays_negative(self):
+        queue = {"usedQuota": {"computing": {
+            "A100": {"total": {"high": 8}, "used": {"high": 9, "low": 4}}}}}
+        rows = PlatformAPI.queue_free_resources(queue)
+        assert rows[0]["used"] == 9 and rows[0]["free"] == -1
 
     def test_no_quota_returns_empty(self):
         assert PlatformAPI.queue_free_resources({}) == []
@@ -574,6 +600,42 @@ class TestSharedQueueEndpoints:
         assert body["queueCategory"] == "QUEUE_CATEGORY_IDLE"
         assert body["projsetId"] == "ps-1"
 
+    def test_list_shared_queues_without_projset_scopes_to_joined_projsets(self):
+        # Unscoped, the platform also returns pools whose visibleProjsets
+        # exclude the account; jrun queues listed them as usable.
+        api, opener = _authed(
+            PROJSETS,
+            {"sharedQueues": [{"queueId": "q1", "name": "Public-Pool-A"}]},
+            {"sharedQueues": [{"queueId": "q1", "name": "Public-Pool-A"},
+                              {"queueId": "q2", "name": "Public-Pool-B"}]},
+        )
+        rows = api.list_shared_queues(queue_category="public")
+        assert [r["name"] for r in rows] == ["Public-Pool-A", "Public-Pool-B"]
+        assert [_body(r).get("projsetId") for r in opener.requests[1:]] == ["ps-1", "ps-2"]
+
+    def test_list_shared_queues_all_pools_skips_projset_scoping(self):
+        # --all: one unscoped request, no select-joined probing first.
+        api, opener = _authed({"sharedQueues": [
+            {"queueId": "q1", "name": "Public-Pool-A"},
+            {"queueId": "q9", "name": "Other-Projset-Pool"},
+        ]})
+        rows = api.list_shared_queues(queue_category="public", all_pools=True)
+        assert [r["name"] for r in rows] == ["Public-Pool-A", "Other-Projset-Pool"]
+        assert len(opener.requests) == 1  # no select-joined probing
+        assert "projsetId" not in _body(opener.requests[0])
+
+    def test_list_shared_queues_all_pools_ignores_explicit_projset(self):
+        api, opener = _authed({"sharedQueues": [{"queueId": "q9", "name": "Foreign"}]})
+        rows = api.list_shared_queues(projset_id="ps-1", all_pools=True)
+        assert [r["name"] for r in rows] == ["Foreign"]
+        assert "projsetId" not in _body(opener.requests[0])
+
+    def test_list_shared_queues_no_joined_projset_falls_back_unscoped(self):
+        api, opener = _authed({"items": []},
+                              {"sharedQueues": [{"queueId": "q1", "name": "P"}]})
+        assert [r["name"] for r in api.list_shared_queues()] == ["P"]
+        assert "projsetId" not in _body(opener.requests[1])
+
     def test_job_counts_default_projset_and_body(self):
         api, opener = _authed(PROJSETS, {"items": [{"runningCount": 2}]})
         rows = api.list_shared_queue_job_counts(queue_category="public")
@@ -593,10 +655,12 @@ class TestSharedQueueEndpoints:
         assert _body(opener.requests[1])["projsetId"] == "ps-1"
 
     def test_find_queue_shared_uses_shared_list(self):
-        api, opener = _authed({"sharedQueues": [{"id": "q1", "name": "Public-Pool-A"}]})
+        api, opener = _authed({"items": [{"projsetInfo": {"id": "ps-1"}}]},
+                              {"sharedQueues": [{"id": "q1", "name": "Public-Pool-A"}]})
         queue = api.find_queue("Public-Pool-A", queue_category="public")
         assert queue["id"] == "q1"
-        assert opener.requests[0].full_url.endswith("/api/v1/shared-queue/list")
+        assert opener.requests[1].full_url.endswith("/api/v1/shared-queue/list")
+        assert _body(opener.requests[1])["projsetId"] == "ps-1"
 
 
 class TestWaitingCounts:
@@ -647,6 +711,19 @@ class TestWaitingCounts:
         assert body["queueId"] == "q-1"
         assert body["job_state"] == [0]
 
+    def test_dedicated_waiting_jobs_drops_preemptible_low(self):
+        api, opener = _authed({"jobInfos": [
+            {"priority": "low", "totalAcceleratorCount": 8},
+            {"priority": "high", "totalAcceleratorCount": 4},
+            {"priority": "medium", "totalAcceleratorCount": 2},
+            {"totalAcceleratorCount": 1},
+        ]})
+        jobs = api.dedicated_waiting_jobs("q-1", projset_id="ps")
+        assert [j["totalAcceleratorCount"] for j in jobs] == [4, 2, 1]
+        body = _body(opener.requests[0])
+        assert body["queueId"] == "q-1"
+        assert body["job_state"] == [0]
+
     def test_shared_waiting_cards_sums_each_category(self):
         api, opener = _authed({"jobInfos": [
             {"queueCategory": "QUEUE_CATEGORY_PUBLIC", "totalAcceleratorCount": 32},
@@ -660,12 +737,96 @@ class TestWaitingCounts:
         # The pool with nothing waiting costs no request.
         assert len(opener.requests) == 1
 
-    def test_shared_waiting_ahead_is_priority_aware(self):
+    def test_shared_waiting_ahead_counts_only_its_own_mode(self):
+        # Idle jobs may run on any card of the cluster, so waiting public jobs
+        # do not hold them up (2026-12-15); each mode waits behind itself.
         counts = {("QUEUE_CATEGORY_PUBLIC", "q"): 2, ("QUEUE_CATEGORY_IDLE", "q"): 5}
         assert shared_waiting_ahead(counts, "public", "q") == 2
-        assert shared_waiting_ahead(counts, "QUEUE_CATEGORY_IDLE", "q") == 7
+        assert shared_waiting_ahead(counts, "QUEUE_CATEGORY_IDLE", "q") == 5
+        assert shared_waiting_ahead(counts, "idle", "q") == 5
         assert shared_waiting_ahead(counts, "public", "other") == 0
         assert shared_waiting_ahead(None, "public", "q") is None
+
+    def test_queue_jobs_states_and_pagination(self):
+        api, opener = _authed({"jobInfos": [{"id": "a"}, {"id": "b"}]},
+                              {"jobInfos": [{"id": "c"}]})
+        jobs = api.queue_jobs("q-1", JobState.HOLDING, page_size=2)
+        assert [j["id"] for j in jobs] == ["a", "b", "c"]
+        bodies = [_body(r) for r in opener.requests]
+        assert [b["paging"]["page"] for b in bodies] == [1, 2]
+        assert bodies[0]["job_state"] == [1, 5, 6]
+
+    def test_shared_idle_used_cards_sums_idle_holding_rows(self):
+        # Public-Pool-Nvidia-A100 on 2026-12-15: idle 13 Running (39 cards) and
+        # 1 Scheduling (8) next to public jobs; only the idle rows count.
+        api, opener = _authed(
+            {"jobInfos": [
+                {"queueCategory": "QUEUE_CATEGORY_IDLE", "totalAcceleratorCount": 39},
+                {"queueCategory": "QUEUE_CATEGORY_PUBLIC", "totalAcceleratorCount": 272},
+                {"queueCategory": "QUEUE_CATEGORY_IDLE", "totalAcceleratorCount": 8},
+            ]},
+            {"jobInfos": []},
+        )
+        assert api.shared_idle_used_cards(["a100", "v100", "a100", None]) == {
+            "a100": 47, "v100": 0}
+        assert len(opener.requests) == 2  # one read per distinct pool
+        body = _body(opener.requests[0])
+        assert body["queueId"] == "a100"
+        assert body["job_state"] == list(JobState.HOLDING) == [1, 5, 6]
+        # Read across all project sets, like the shared pool's FIFO.
+        assert "Airs-projset-id" not in opener.requests[0].headers
+
+    def test_idle_pool_resources_has_no_total_or_free(self):
+        pool = {"acceleratorModel": "H100", "quota": {"acceleratorCount": 424},
+                "used": {"acceleratorCount": 400}}
+        assert idle_pool_resources(pool, 58) == [
+            {"model": "H100", "total": None, "used": 58, "free": None}]
+        assert idle_pool_resources(pool, None)[0]["used"] is None
+
+
+class TestQueueCategories:
+    def test_queue_kinds_merges_dedicated_and_shared(self):
+        api, opener = _authed(
+            {"queueSummaryInfos": [{"id": "ded-1", "name": "q1"}]},
+            {"sharedQueues": [{"queue": {"queueId": "shared-1", "name": "Public-Pool"}}]},
+        )
+        assert api.queue_kinds(projset_id="ps") == {"ded-1": "dedicated",
+                                                   "shared-1": "shared"}
+        # One shared-pool listing covers both public and idle.
+        shared = [_body(r) for r in opener.requests
+                  if r.full_url.endswith("/api/v1/shared-queue/list")]
+        assert len(shared) == 1
+        assert "queueCategory" not in shared[0]
+
+    def test_queue_kinds_propagates_api_errors(self):
+        api, _ = _authed(make_http_error(403, {"message": "denied"}))
+        with pytest.raises(ApiError):
+            api.queue_kinds(projset_id="ps")
+
+    def test_job_category_prefers_the_job_row_field(self):
+        row = {"queueCategory": "QUEUE_CATEGORY_IDLE", "queueId": "ded-1",
+               "priority": "high"}
+        assert job_queue_category(row, {"ded-1": "dedicated"}) == "idle"
+
+    def test_job_category_from_queue_kind_and_priority(self):
+        kinds = {"ded-1": "dedicated", "shared-1": "shared"}
+        assert job_queue_category({"queueId": "ded-1", "priority": "high"}, kinds) \
+            == "dedicated"
+        assert job_queue_category({"queueId": "shared-1", "priority": "high"}, kinds) \
+            == "public"
+        assert job_queue_category({"queueId": "shared-1", "priority": "low"}, kinds) \
+            == "idle"
+
+    def test_job_category_unknown_shared_mode_is_shared(self):
+        kinds = {"shared-1": "shared"}
+        assert job_queue_category({"queueId": "shared-1", "priority": "medium"}, kinds) \
+            == "shared"
+        assert job_queue_category({"queueId": "shared-1"}, kinds) == "shared"
+
+    def test_job_category_unknown_queue_is_dash(self):
+        assert job_queue_category({"queueId": "other", "priority": "high"},
+                                  {"ded-1": "dedicated"}) == "-"
+        assert job_queue_category({}, None) == "-"
 
 
 class TestResolveProjectContext:

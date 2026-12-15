@@ -74,6 +74,34 @@ class TestStatusFormatter:
         assert "platform-multi.baai.ac.cn" in output
         assert "clusterName=dx-calc1" in output
 
+    def test_print_job_table_shows_category_by_default(self, formatter, capsys):
+        formatter.print_job_table({
+            "j1": {"name": "job-1", "status": "Running",
+                   "submitted_at": "2024-01-01T00:00:00",
+                   "queue_name": "q-1", "queue_category": "public"},
+            "j2": {"name": "job-2", "status": "Running",
+                   "submitted_at": "2024-01-01T00:01:00"},
+        })
+        lines = capsys.readouterr().out.splitlines()
+        assert "CATEGORY" in lines[0]
+        assert "QUEUE" not in lines[0]  # the queue name is opt-in
+        assert "public" in lines[2]
+        # An untracked queue shows a dash rather than a guessed category.
+        start = lines[0].index("CATEGORY")
+        assert lines[2][start:start + 10].strip() == "public"
+        assert lines[3][start:start + 10].strip() == "-"
+
+    def test_print_job_table_show_queue(self, formatter, capsys):
+        formatter.print_job_table({
+            "j1": {"name": "job-1", "status": "Running",
+                   "submitted_at": "2024-01-01T00:00:00",
+                   "queue_name": "Public-Pool-H20", "queue_category": "idle"},
+        }, show_queue=True)
+        lines = capsys.readouterr().out.splitlines()
+        assert "QUEUE" in lines[0] and "CATEGORY" in lines[0]
+        assert lines[0].index("QUEUE") < lines[0].index("CATEGORY")
+        assert "Public-Pool-H20" in lines[2] and "idle" in lines[2]
+
 
 class TestStatusColors:
     def test_all_known_statuses_have_colors(self):
@@ -114,14 +142,28 @@ class TestDisplayHelpers:
 
     def test_print_summary_table(self, formatter, capsys):
         rows = [
-            ("my-search (2 jobs)", "1 Running, 1 Succeed", "2024-01-01", None, "search"),
-            ("single-job", "Running", "2024-01-02", "jid-1", "job"),
+            ("my-search (2 jobs)", "1 Running, 1 Succeed", "2024-01-01", None, "search",
+             "public,idle", None),
+            ("single-job", "Running", "2024-01-02", "jid-1", "job", "dedicated", "q-1"),
         ]
         formatter.print_summary_table(rows, {})
         out = capsys.readouterr().out
         assert "my-search (2 jobs)" in out
         assert "single-job" in out
         assert "NAME" in out and "STATUS" in out
+        assert "CATEGORY" in out
+        assert "public,idle" in out and "dedicated" in out
+        assert "q-1" not in out  # the queue name is opt-in
+
+    def test_print_summary_table_show_queue(self, formatter, capsys):
+        rows = [
+            ("single-job", "Running", "2024-01-02", "jid-1", "job", "dedicated", "q-1"),
+        ]
+        formatter.print_summary_table(rows, {}, show_queue=True)
+        lines = capsys.readouterr().out.splitlines()
+        assert "QUEUE" in lines[0]
+        assert lines[0].index("QUEUE") < lines[0].index("CATEGORY")
+        assert "q-1" in lines[2]
 
     def test_pad_cjk_aware(self):
         from jrun.formatter import display_width, pad

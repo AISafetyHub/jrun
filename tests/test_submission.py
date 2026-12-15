@@ -389,6 +389,13 @@ class TestSubmitSingle:
         info = project.load_tracker()["jobs"]["uuid-1"]
         assert info["experiment_id"] == "eid"
 
+    def test_queue_is_recorded_for_status_display(self, project):
+        spec = ExperimentSpec(name="e", queue_name="Public-Pool-H20", queue_category="public")
+        platform = _platform(["uuid-1"])
+        self._submit(project, platform, spec=spec)
+        info = project.load_tracker()["jobs"]["uuid-1"]
+        assert (info["queue_name"], info["queue_category"]) == ("Public-Pool-H20", "public")
+
     def test_overwrite_stops_old_running_job_then_replaces_mapping(self, project):
         project.record_single_job("old-id", "j1")
         platform = _platform(["uuid-2"])
@@ -537,6 +544,14 @@ class TestSubmitJobs:
         assert (job.resource_config.project_set_name,
                 job.resource_config.project_name) == ("ps", "p")
         assert platform.run_config.call_args.kwargs["queue_category"] == "QUEUE_CATEGORY_IDLE"
+
+    def test_placed_queue_is_recorded_per_job(self, project):
+        spec = ExperimentSpec(name="e", queue_name="Public-Pool-H20", queue_category="idle")
+        platform = _platform(["id-a"])
+        submit_jobs(project, platform, _resolved(spec), "search", "c.yaml",
+                    [Job(name="a")], SCHED, echo=lambda m: None)
+        info = project.load_tracker()["jobs"]["id-a"]
+        assert (info["queue_name"], info["queue_category"]) == ("Public-Pool-H20", "idle")
 
     def test_scheduler_gets_the_platform_context(self, project):
         platform = _platform(["id-a"])
