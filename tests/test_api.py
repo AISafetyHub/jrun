@@ -210,21 +210,18 @@ class TestQueueFreeResources:
 
 class TestSharedQueues:
     def test_list_shared_queues_and_counts(self):
-        shared = {
-            "paging": {"total": 1},
-            "sharedQueues": [{
-                "queueId": "shared-q", "name": "Public-Pool-H20",
-                "acceleratorModel": "H20", "quotaId": "quota",
-                "sharedQuotaId": "shared-quota",
-            }],
-        }
         counts = {"paging": {"total": 1}, "items": [{
-            "queue": {"queueId": "shared-q"}, "runningCount": 2,
+            "queue": {"queueId": "shared-q", "name": "Public-Pool-H20",
+                      "acceleratorModel": "H20", "quotaId": "quota",
+                      "sharedQuotaId": "shared-quota"},
+            "runningCount": 2,
         }]}
-        opener = FakeOpener({"token": "t"}, shared, counts)
+        opener = FakeOpener({"token": "t"}, counts, counts)
         api = PlatformAPI(opener=opener, ak="ak", sk="sk")
         rows = api.list_shared_queues(proj_id="p", projset_id="ps", queue_category="public")
+        assert rows[0]["name"] == "Public-Pool-H20"
         assert rows[0]["queueCategory"] == "QUEUE_CATEGORY_PUBLIC"
+        assert opener.requests[1].full_url.endswith("/api/v1/shared-queue/job-count")
         job_counts = api.list_shared_queue_job_counts(
             proj_id="p", projset_id="ps", queue_category="public"
         )
@@ -589,9 +586,10 @@ PROJSETS = {"items": [{"projsetInfo": {"id": "ps-1", "name": "baai-safety"}},
 
 class TestSharedQueueEndpoints:
     def test_list_shared_queues_unwraps_and_tags_category(self):
-        api, opener = _authed({"sharedQueues": [
+        api, opener = _authed({"items": [
             {"queue": {"id": "q1", "name": "Public-Pool-A"}},
-            {"id": "q2", "name": "Public-Pool-B"},
+            {"queue": {"id": "q2", "name": "Public-Pool-B"}},
+            {"runningCount": 2},
         ]})
         rows = api.list_shared_queues(projset_id="ps-1", queue_category="idle")
         assert [r["name"] for r in rows] == ["Public-Pool-A", "Public-Pool-B"]
@@ -600,18 +598,30 @@ class TestSharedQueueEndpoints:
         assert body["queueCategory"] == "QUEUE_CATEGORY_IDLE"
         assert body["projsetId"] == "ps-1"
 
-    def test_list_shared_queues_without_projset_scopes_to_joined_projsets(self):
-        # Unscoped, the platform also returns pools whose visibleProjsets
-        # exclude the account; jrun queues listed them as usable.
+    def test_list_shared_queues_without_projset_uses_default_projset(self):
+        # job-count takes one projset (the first joined one), not a per-projset
+        # loop like the old list call.
         api, opener = _authed(
             PROJSETS,
-            {"sharedQueues": [{"queueId": "q1", "name": "Public-Pool-A"}]},
-            {"sharedQueues": [{"queueId": "q1", "name": "Public-Pool-A"},
-                              {"queueId": "q2", "name": "Public-Pool-B"}]},
+            {"items": [{"queue": {"queueId": "q1", "name": "Public-Pool-A"}}]},
         )
         rows = api.list_shared_queues(queue_category="public")
-        assert [r["name"] for r in rows] == ["Public-Pool-A", "Public-Pool-B"]
-        assert [_body(r).get("projsetId") for r in opener.requests[1:]] == ["ps-1", "ps-2"]
+        assert [r["name"] for r in rows] == ["Public-Pool-A"]
+        assert _body(opener.requests[1])["projsetId"] == "ps-1"
+        assert opener.requests[1].full_url.endswith("/api/v1/shared-queue/job-count")
+
+    def test_list_shared_queues_without_category_merges_public_and_idle(self):
+        api, opener = _authed(
+            {"items": [{"queue": {"queueId": "q1", "name": "Public-Pool-A"}}]},
+            {"items": [{"queue": {"queueId": "q1", "name": "Public-Pool-A"}},
+                       {"queue": {"queueId": "q2", "name": "Idle-Only-Pool"}}]},
+        )
+        rows = api.list_shared_queues(projset_id="ps-1")
+        assert [r["name"] for r in rows] == ["Public-Pool-A", "Idle-Only-Pool"]
+        assert [r["queueCategory"] for r in rows] == [
+            "QUEUE_CATEGORY_PUBLIC", "QUEUE_CATEGORY_IDLE"]
+        assert [_body(r)["queueCategory"] for r in opener.requests] == [
+            "QUEUE_CATEGORY_PUBLIC", "QUEUE_CATEGORY_IDLE"]
 
     def test_list_shared_queues_all_pools_skips_projset_scoping(self):
         # --all: one unscoped request, no select-joined probing first.
@@ -632,7 +642,8 @@ class TestSharedQueueEndpoints:
 
     def test_list_shared_queues_no_joined_projset_falls_back_unscoped(self):
         api, opener = _authed({"items": []},
-                              {"sharedQueues": [{"queueId": "q1", "name": "P"}]})
+                              {"items": [{"queue": {"queueId": "q1", "name": "P"}}]},
+                              {"items": []})
         assert [r["name"] for r in api.list_shared_queues()] == ["P"]
         assert "projsetId" not in _body(opener.requests[1])
 
@@ -656,10 +667,10 @@ class TestSharedQueueEndpoints:
 
     def test_find_queue_shared_uses_shared_list(self):
         api, opener = _authed({"items": [{"projsetInfo": {"id": "ps-1"}}]},
-                              {"sharedQueues": [{"id": "q1", "name": "Public-Pool-A"}]})
+                              {"items": [{"queue": {"id": "q1", "name": "Public-Pool-A"}}]})
         queue = api.find_queue("Public-Pool-A", queue_category="public")
         assert queue["id"] == "q1"
-        assert opener.requests[1].full_url.endswith("/api/v1/shared-queue/list")
+        assert opener.requests[1].full_url.endswith("/api/v1/shared-queue/job-count")
         assert _body(opener.requests[1])["projsetId"] == "ps-1"
 
 
@@ -788,15 +799,18 @@ class TestQueueCategories:
     def test_queue_kinds_merges_dedicated_and_shared(self):
         api, opener = _authed(
             {"queueSummaryInfos": [{"id": "ded-1", "name": "q1"}]},
-            {"sharedQueues": [{"queue": {"queueId": "shared-1", "name": "Public-Pool"}}]},
+            {"items": [{"queue": {"queueId": "shared-1", "name": "Public-Pool"}}]},
+            {"items": [{"queue": {"queueId": "shared-1", "name": "Public-Pool"}},
+                       {"queue": {"queueId": "idle-only", "name": "Idle-Pool"}}]},
         )
         assert api.queue_kinds(projset_id="ps") == {"ded-1": "dedicated",
-                                                   "shared-1": "shared"}
-        # One shared-pool listing covers both public and idle.
+                                                   "shared-1": "shared",
+                                                   "idle-only": "shared"}
+        # Shared pools are read from job-count, once per mode.
         shared = [_body(r) for r in opener.requests
-                  if r.full_url.endswith("/api/v1/shared-queue/list")]
-        assert len(shared) == 1
-        assert "queueCategory" not in shared[0]
+                  if r.full_url.endswith("/api/v1/shared-queue/job-count")]
+        assert [b["queueCategory"] for b in shared] == [
+            "QUEUE_CATEGORY_PUBLIC", "QUEUE_CATEGORY_IDLE"]
 
     def test_queue_kinds_propagates_api_errors(self):
         api, _ = _authed(make_http_error(403, {"message": "denied"}))
@@ -860,11 +874,11 @@ class TestResolveProjectContext:
 
 class TestPlacementHelpers:
     def test_list_category_queues_dispatch(self):
-        api, opener = _authed({"sharedQueues": [{"id": "q1", "name": "S"}]},
+        api, opener = _authed({"items": [{"queue": {"id": "q1", "name": "S"}}]},
                               {"queueSummaryInfos": [{"id": "d1", "name": "D"}]})
         assert [q["name"] for q in api.list_category_queues("idle", projset_id="ps")] == ["S"]
         assert [q["name"] for q in api.list_category_queues(None, projset_id="ps")] == ["D"]
-        assert opener.requests[0].full_url.endswith("/api/v1/shared-queue/list")
+        assert opener.requests[0].full_url.endswith("/api/v1/shared-queue/job-count")
         assert opener.requests[1].full_url.endswith("/queue/select")
 
     def test_shared_queue_budgets(self):

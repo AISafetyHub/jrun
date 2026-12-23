@@ -1653,6 +1653,20 @@ Body（`projId` / `projsetId` / `queueCategory` 只在有值时发送）：
 `jrun queues --all`（`list_shared_queues(all_pools=True)`）不做这层收窄，发一次不带
 `projsetId` 的请求列出平台全部资源池，即使同时给了 `--projset-id`。
 
+**这个列表接口只返回可见的资源池，共享池列表改由 `shared-queue/job-count` 提供
+（2026-12-23 实测）**：baai-safety 账号下，带项目集的 `shared-queue/list` 在 public
+和 idle 两种模式下都只返回 6 个池子（`visibleProjsets` 不含本账号项目集的池子被过滤掉），
+而 `shared-queue/job-count` 带 `queueCategory: QUEUE_CATEGORY_IDLE` 时返回全部 20 个
+（`allProjsets` 取 true/false 都一样；public 模式仍是本项目集可用的 6 个）。闲时模式
+不受 `visibleProjsets` 限制。job-count 每行的 `queue` 字段就是与 list 相同的队列对象，
+所以 `PlatformAPI.list_shared_queues()`（不带 `all_pools`）改为按模式调用
+`shared-queue/job-count`，取 `row.queue` 作为队列行并写回 `queueCategory`；不给
+`queue_category` 时合并 public 与 idle 两种模式、按 `queueId` 去重。不带 `projset_id`
+时直接用 job-count 的默认项目集（第一个已加入的项目集），不再逐个项目集查询。
+`jrun queues --all` 仍走不带 `projsetId` 的 `shared-queue/list`。
+`jrun queues` 每个共享模式只读一次 job-count，同时用作资源池列表和 RUN/LIMIT 计数；
+job-count 读取失败时该模式的共享池不显示，并在 stderr 打印 warning。
+
 响应：行列表位于 `sharedQueues[]`（部分版本为 `items[]`）。每行可能是队列对象
 本身，也可能包了一层 `{"queue": {...}}`，jrun 两种都接受，并把请求的
 `queueCategory` 写回每行。队列对象的关键字段：
@@ -1692,7 +1706,7 @@ Body（`projId` / `projsetId` / `queueCategory` 只在有值时发送）：
 ### shared-queue/job-count
 
 jrun 实现：`PlatformAPI.list_shared_queue_job_counts()`（`jrun queues` 的
-RUN 列）。未显式传 `projset_id` 时使用账号第一个已加入的项目集。
+RUN 列，以及不带 `--all` 时的共享资源池列表，见上节）。未显式传 `projset_id` 时使用账号第一个已加入的项目集。
 
 Body（`projsetId` / `zoneId` 只在有值时发送）：
 
@@ -1809,8 +1823,8 @@ category only accepts priority「high」/「low」”，2026-11-24 两者都已�
 计算；某个队列没有配置上限（或该模式没有上限）时该队列视为不限。返回值形如
 `{("QUEUE_CATEGORY_IDLE", "Public-Pool-NVIDIA-V100"): 3}`，落位和 scheduler 都只
 看作业所在队列的条目。
-auto 分配（`placement.py`）在此基础上，结合 queue/select 和 shared-queue/list
-返回的空闲卡数（`queue_free_resources`）为每个任务选择队列；公共空闲卡只给 public
+auto 分配（`placement.py`）在此基础上，结合 queue/select 和共享池列表（默认取自
+shared-queue/job-count，见 §17）返回的空闲卡数（`queue_free_resources`）为每个任务选择队列；公共空闲卡只给 public
 任务用，idle 任务不看也不消耗它。scheduler 每轮轮询前读取一次剩余名额，作业所在队列
 名额为 0 时不启动该任务；读取失败时直接尝试 `job run`。
 
@@ -1859,8 +1873,8 @@ jrun 写入的变量也会出现在任务环境中（实测）：config 的 `env
 | `GET /users/token/userinfo` | `get_userinfo` | `_current_user` / `whoami` | 取 `creatorId`（建/删实验前）；`jrun login` 校验；`jrun whoami`；远程服务以调用者 token 验证身份 |
 | `POST /projsets/select-joined` | `projsets_select_joined` | `list_joined_projsets` / `resolve_project_context` / `whoami` | projset 上下文补全；`project_set_name`/`project_name` → ID；远程服务检查调用者是否已加入项目集 |
 | `POST /queue/select` | `queue_select` | `list_queues` / `list_category_queues` / `find_queue` / `queue_free_resources`；`placement.py` `collect_candidates` | `jrun queues`、队列名→ID 解析、空闲配额、调度策略、auto 选队列的专属候选 |
-| `POST /shared-queue/list` | `shared_queue_list` | `list_shared_queues` / `list_category_queues`；`placement.py` `collect_candidates` | 公共/闲时资源池与卡型、配额、集群/可用区、auto 选队列的共享候选；远程服务以调用者 token（idle 视角）检查资源池可见性 |
-| `POST /shared-queue/job-count` | `shared_queue_job_count` | `list_shared_queue_job_counts` / `shared_queue_budgets` / `shared_waiting_counts` | 本项目集运行/排队数（RUN 列、剩余提交名额）；所有项目集的排队数（WAITING 列、auto 避开 FIFO 排队） |
+| `POST /shared-queue/list` | `shared_queue_list` | `list_shared_queues(all_pools=True)`（仅 `jrun queues --all`）；远程服务以调用者 token（idle 视角）检查资源池可见性 | 不带 `projsetId` 的全部资源池（`--all`）；该接口只返回 `visibleProjsets` 内的池子，所以不作默认资源池来源 |
+| `POST /shared-queue/job-count` | `shared_queue_job_count` | `list_shared_queue_job_counts` / `list_shared_queues`（默认）/ `shared_queue_budgets` / `shared_waiting_counts`；`placement.py` `collect_candidates` | 共享资源池列表（每行 `queue` 即队列对象；idle 模式返回全部池子）与卡型、配额、集群/可用区；本项目集运行/排队数（RUN 列、剩余提交名额）；所有项目集的排队数（WAITING 列、auto 避开 FIFO 排队） |
 | `POST /shared-queue/config` | `shared_queue_config` | `shared_queue_limits` / `shared_queue_budgets` | 公共/闲时每个共享队列的上限；剩余提交名额 |
 | `POST /job/cancel` | `job_cancel` | `cancel_job` | `PlatformClient.job_stop()`（`jrun job stop`、覆盖前停止旧 job） |
 | `POST /job/archive` | `job_archive` | `archive_job` | `PlatformClient.job_cancel()`（`jrun job remove` 归档已结束的 job） |

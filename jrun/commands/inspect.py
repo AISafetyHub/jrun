@@ -5,6 +5,7 @@ import click
 from jrun.api import (PlatformAPI, idle_pool_resources, job_queue_category,
                       queue_location_info, shared_waiting_ahead)
 from jrun.errors import ApiError
+from jrun.models import normalize_queue_category
 from jrun.jiuding.enums import blocks_on_waiting
 from jrun.formatter import (display_width, format_ms, pad, pct, rpad,
                             snapshot_sort_key, truncate)
@@ -35,33 +36,45 @@ def queues(proj_id, projset_id, ids, show_all, category, as_json):
         queue_list = []
         if "dedicated" in wanted:
             queue_list.extend(api.list_queues(proj_id=proj_id, projset_id=projset_id))
-        for shared_category in ("public", "idle"):
-            if shared_category not in wanted:
-                continue
-            queue_list.extend(api.list_shared_queues(
-                proj_id=proj_id, projset_id=projset_id,
-                queue_category=shared_category, all_pools=show_all,
-            ))
         shared_counts = {}
         shared_limits = {}
         for shared_category in ("public", "idle"):
             if shared_category not in wanted:
                 continue
+            # job-count doubles as the pool list (list hides pools outside
+            # visibleProjsets, idle ignores visibility), so read it once.
             try:
                 count_rows = api.list_shared_queue_job_counts(
                     proj_id=proj_id, projset_id=projset_id,
                     queue_category=shared_category,
                 )
+            except ApiError as e:
+                click.echo(f"Warning: {shared_category} shared queues unavailable: {e}",
+                           err=True)
+                count_rows = None
+            if count_rows is not None:
                 for row in count_rows:
                     queue = row.get("queue") or {}
                     queue_id = queue.get("queueId") or queue.get("id")
                     if queue_id:
                         shared_counts[(shared_category, queue_id)] = row
+                if show_all:
+                    try:
+                        queue_list.extend(api.list_shared_queues(
+                            proj_id=proj_id, projset_id=projset_id,
+                            queue_category=shared_category, all_pools=True,
+                        ))
+                    except ApiError as e:
+                        click.echo(f"Warning: {shared_category} shared queues "
+                                   f"unavailable: {e}", err=True)
+                else:
+                    queue_list.extend(_queues_from_counts(count_rows, shared_category))
+            try:
                 shared_limits[shared_category] = api.shared_queue_limits(
                     proj_id=proj_id, projset_id=projset_id,
                 )
             except ApiError:
-                # Counts/limits are decorative; the queue list still prints.
+                # Limits are decorative; the queue list still prints.
                 pass
         waiting, waiting_cards = _waiting_stats(api, queue_list, wanted, proj_id, projset_id)
         idle_used = _idle_used(api, queue_list)
@@ -137,6 +150,17 @@ def queues(proj_id, projset_id, ids, show_all, category, as_json):
                     line += (f"  {pad(location['queue_id'], 38)} "
                              f"{pad(location['cluster_id'], 38)} {location['zone_id']}")
                 click.echo(line)
+
+
+def _queues_from_counts(count_rows: list[dict], shared_category: str) -> list[dict]:
+    """Shared-pool rows from job-count rows (each carries its ``queue``)."""
+    category = normalize_queue_category(shared_category)
+    rows = []
+    for row in count_rows:
+        queue = row.get("queue")
+        if isinstance(queue, dict):
+            rows.append({**queue, "queueCategory": category})
+    return rows
 
 
 def _category_name(queue: dict, location: dict) -> str:

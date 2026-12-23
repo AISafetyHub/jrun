@@ -370,30 +370,37 @@ class PlatformAPI(JiudingRest):
         The platform exposes one shared-pool list; ``queue_category`` is a
         submission mode and is attached to each normalized row for callers.
 
-        Without ``projset_id`` the platform returns every pool, including the
-        ones whose ``visibleProjsets`` exclude this account (verified
-        2026-12-15: 19 unscoped vs 8 for the account's only projset). Like
-        ``list_queues``, each joined projset is queried instead and the rows
-        are merged by queue ID; an account without a joined projset falls back
-        to the unscoped list. ``all_pools`` skips that scoping and returns the
-        platform's whole list (``jrun queues --all``), ignoring ``projset_id``
-        for this listing: a scoped request only returns the pools that project
-        set can submit to.
+        The pools come from ``shared-queue/job-count``, not
+        ``shared-queue/list``: list only returns pools whose ``visibleProjsets``
+        include this account's project set, while job-count in idle mode returns
+        every pool (each row carries the same ``queue`` object). Verified
+        2026-12-23: for baai-safety, scoped list returned 6 pools in both modes,
+        scoped job-count returned 6 for public and all 20 for idle. Without
+        ``queue_category`` the public and idle rows are merged by queue ID.
+        ``all_pools`` (``jrun queues --all``) uses the unscoped
+        ``shared-queue/list`` request instead, ignoring ``projset_id`` for this
+        listing.
         """
-        if all_pools:
-            projset_id = None
-        elif not projset_id:
-            projsets = self.list_joined_projsets()
-            if projsets:
-                merged: dict = {}
-                for ps in projsets:
-                    for queue in self.list_shared_queues(
-                            proj_id=proj_id, projset_id=ps.get("id"),
-                            queue_category=queue_category,
-                            page_size=page_size):
-                        key = queue.get("queueId") or queue.get("id") or id(queue)
-                        merged.setdefault(key, queue)
-                return list(merged.values())
+        if not all_pools:
+            categories = ([queue_category] if queue_category
+                          else ["public", "idle"])
+            merged: dict = {}
+            for category in categories:
+                rows = self.list_shared_queue_job_counts(
+                    proj_id=proj_id, projset_id=projset_id,
+                    queue_category=category, page_size=page_size)
+                for row in rows:
+                    queue = row.get("queue") if isinstance(row, dict) else None
+                    if not isinstance(queue, dict):
+                        continue
+                    key = queue.get("queueId") or queue.get("id") or id(queue)
+                    if key in merged:
+                        continue
+                    normalized = dict(queue)
+                    normalized["queueCategory"] = normalize_queue_category(category)
+                    merged[key] = normalized
+            return list(merged.values())
+        projset_id = None
         body: dict = {
             "paging": {"order": "", "page": 1, "pageSize": page_size,
                        "sort": "", "total": 0},
