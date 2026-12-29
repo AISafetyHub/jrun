@@ -329,9 +329,9 @@ search:
     command: echo {x}
     resource_config:
       queue_name: auto
-      queue_category: [public, idle]
-      accelerator_model: [NVIDIA_A100-SXM4-40GB, NVIDIA_V100-PCIE-32GB]
-      accelerator_count: [8, 8]
+      queue_category: [public, public, idle, idle]
+      accelerator_model: [NVIDIA_A100-SXM4-40GB, NVIDIA_V100-PCIE-32GB, NVIDIA_A100-SXM4-40GB, NVIDIA_V100-PCIE-32GB]
+      accelerator_count: 8
     run_options: {duration_hours: 1, usage_desc: public queue evaluation benchmark run for the safety research team, queue_priority_mode: normal, ownership: "366"}
   params:
     - name: x
@@ -385,7 +385,8 @@ class TestAutoPlacement:
             result = runner.invoke(cli, ["submit", _write(tmp_path, AUTO_SEARCH), "--dry-run"])
         assert result.exit_code == 0, result.output
         assert "cannot read queue capacity" in result.output
-        assert f"Queue: auto (public/idle; {A100} x8, {V100} x8)" in result.output
+        assert (f"Queue: auto (public {A100} x8 -> public {V100} x8 -> "
+                f"idle {A100} x8 -> idle {V100} x8)") in result.output
 
     def test_submit_places_only_jobs_being_submitted(self, runner, project_dir, tmp_path,
                                                      monkeypatch, platform):

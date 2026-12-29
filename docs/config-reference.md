@@ -193,7 +193,7 @@ run_options:
 
 ## 7. `queue_name: auto` 自动落位
 
-空闲卡常常散落在多个队列和多个型号上。这时把 `queue_name` 写成 `auto`，用 `(accelerator_model, accelerator_count)`
+空闲卡常常散落在多个队列和多个型号上。这时把 `queue_name` 写成 `auto`，用 `(queue_category, accelerator_model, accelerator_count)`
 列表表达可接受的组合，让 jrun 自己挑队列（示例见 `examples/auto.yaml`）。
 
 ```yaml
@@ -213,14 +213,26 @@ run_options:                          # 允许 public，所以必填
   ownership: "366"
 ```
 
+三项按位置一一配对，保留重复项。标量或单元素列表会复用，其余列表长度必须一致。
+旧配置若依赖类别和型号的笛卡尔积，需要逐项列出所有允许的组合。例如上例只允许公共 A100 和闲时 V100。
+下面的单卡配置依次尝试专属 A100、闲时 A800、闲时 A100、闲时 V100：
+
+```yaml
+resource_config:
+  queue_name: auto
+  queue_category: [dedicated, idle, idle, idle]
+  accelerator_model: [NVIDIA_A100-SXM4-40GB, LC_NVIDIA_A800-SXM4-80GB, NVIDIA_A100-SXM4-40GB, NVIDIA_V100-PCIE-32GB]
+  accelerator_count: 1
+```
+
 提交时 jrun 读取每个候选队列的空闲卡数，以及**每个共享队列各自的**剩余公共/闲时提交名额（`jrun queues`
 的 RUN/LIMIT 列，即该队列的上限减去它自己运行中与排队中的任务；不在项目集内跨池加总），
 然后按顺序安置本次要提交的任务：
 
-1. **立刻启动**：按类别偏好、组合偏好、空闲卡从多到少，第一个满足「空闲卡 ≥ `accelerator_count` × 角色副本总数」、
+1. **立刻启动**：按三元组顺序，同一组合内按空闲卡从多到少，第一个满足「空闲卡 ≥ `accelerator_count` × 角色副本总数」、
    「前面没有排队任务」、且（公共/闲时）还有提交名额的候选。
 2. **平台排队**：哪里都放不下的任务，若列表里有 `dedicated` 就投到专属队列（专属队列接受排队提交），
-   否则投到一个还有名额的公共/闲时队列。这类里优先排队任务最少的，其次空闲卡最多的。
+   否则投到一个还有名额的公共/闲时队列。同类候选先按配置顺序，再按等待卡数、等待任务数升序和空闲卡数降序选择。
 3. **等名额**：公共/闲时名额用尽时，配置按首选队列先装好，由后台 scheduler 在名额空出后启动
    （有没有 `parallel_trials` 都可以）。单个 `job:` 如果需要等名额，直接报错而不是静默排队。
 

@@ -135,7 +135,7 @@ queue's own remaining submit slots, then start, queue, or wait for a slot accord
 ```yaml
 resource_config:
   queue_name: auto
-  queue_category: [public, idle]      # preference order
+  queue_category: [public, idle]      # public A100, then idle V100 (paired by position)
   accelerator_model: [NVIDIA_A100-SXM4-40GB, NVIDIA_V100-PCIE-32GB]
   accelerator_count: [4, 8]           # paired by position
 ```

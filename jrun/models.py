@@ -72,16 +72,16 @@ def normalize_queue_category(value: str | None) -> str:
     return normalized
 
 
-def normalize_queue_categories(value) -> tuple[str, ...]:
+def normalize_queue_categories(value, *, unique=True) -> tuple[str, ...]:
     """Normalize a category or a preference-ordered list of categories.
 
-    None means dedicated. Duplicates are dropped, keeping the first position.
+    None means dedicated. By default duplicates are dropped, keeping the first position.
     """
     if isinstance(value, (list, tuple)):
         if not value:
             raise ValueError("queue_category list must not be empty")
         items = [normalize_queue_category(v) for v in value]
-        return tuple(dict.fromkeys(items))
+        return tuple(dict.fromkeys(items)) if unique else tuple(items)
     return (normalize_queue_category(value),)
 
 
@@ -543,6 +543,22 @@ class JobTarget:
         """Normalized categories in preference order (dedicated when unset)."""
         return normalize_queue_categories(self.queue_category)
 
+    def placement_choices(self, rc: ResourceConfig):
+        """Pair the effective categories with GPU choices, broadcasting singletons."""
+        categories = normalize_queue_categories(self.queue_category, unique=False)
+        pairs = rc.accelerator_choices()
+        if len(categories) == 1:
+            categories *= len(pairs)
+        elif len(pairs) == 1:
+            pairs *= len(categories)
+        elif len(categories) != len(pairs):
+            raise ValueError(
+                f"queue_category ({len(categories)}) and accelerator_model/"
+                f"accelerator_count ({len(pairs)}) lists differ in length"
+            )
+        return [(category, model, count)
+                for category, (model, count) in zip(categories, pairs)]
+
     @property
     def category(self) -> str:
         """Normalized queue category enum (dedicated when unset).
@@ -574,7 +590,7 @@ def job_target(job: Job, spec: ExperimentSpec | None) -> JobTarget:
         queue_name = None
     category = pick(rc.queue_category, "queue_category")
     if isinstance(category, (list, tuple)):
-        categories = normalize_queue_categories(category)
+        categories = normalize_queue_categories(category, unique=False)
         category = categories if len(categories) > 1 else categories[0]
     elif category:
         category = normalize_queue_category(category)
@@ -601,10 +617,10 @@ def validate_job(job: Job, spec: ExperimentSpec | None):
     target = job_target(job, spec)
     rc = job.resource_config
     if target.is_auto:
-        choices = rc.accelerator_choices()
-        if any(model is None for model, _ in choices):
+        choices = target.placement_choices(rc)
+        if any(model is None for _, model, _ in choices):
             raise ValueError("queue_name: auto requires resource_config.accelerator_model")
-        if any(count is None for _, count in choices):
+        if any(count is None for _, _, count in choices):
             raise ValueError("queue_name: auto requires resource_config.accelerator_count")
         for role in rc.roles or []:
             if role.accelerator_model is not None or role.accelerator_count is not None:

@@ -100,8 +100,9 @@ def _echo_job_details(echo, job, spec, route=None):
         echo(f"  Image: {target.image}{region}")
     categories = "/".join(queue_category_alias(c) for c in target.categories)
     if target.is_auto:
-        pairs = ", ".join(f"{m} x{c}" for m, c in job.resource_config.accelerator_choices())
-        echo(f"  Queue: auto ({categories}; {pairs})")
+        choices = target.placement_choices(job.resource_config)
+        order = " -> ".join(f"{queue_category_alias(cat)} {m} x{c}" for cat, m, c in choices)
+        echo(f"  Queue: auto ({order})")
     elif target.queue_name:
         echo(f"  Queue: {target.queue_name} ({categories})")
     if target.project_set_name or target.project_name or target.region_name or target.zone_name:

@@ -245,7 +245,7 @@ search:
       - torchrun eval.py --data {data}
     resource_config:
       queue_name: auto
-      queue_category: [public, idle]   # preference order; add idle only if preemption is OK
+      queue_category: [public, idle]   # pair by index with model and count; idle is preemptible
       project_set_name: replace-with-project-set
       project_name: replace-with-project
       accelerator_model: [replace-with-model-a, replace-with-model-b]

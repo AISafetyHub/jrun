@@ -1,7 +1,7 @@
 """Automatic queue placement for ``resource_config.queue_name: auto``.
 
-An auto job lists acceptable (accelerator_model, accelerator_count) pairs and
-queue categories, both in preference order. At submit time jrun reads every
+An auto job lists (queue_category, accelerator_model, accelerator_count) triples
+in preference order. At submit time jrun reads every
 candidate queue's free cards and each shared queue's own public/idle submit
 slot budget, then turns each auto job into an ordinary concrete job (queue,
 category, model, count, location). Everything downstream (queue resolution,
@@ -9,8 +9,7 @@ experiment creation, modify/run, the scheduler) only ever sees concrete jobs.
 
 Placement order:
 
-1. **start** - in job order, the first candidate (category preference, then
-   pair preference, then most free cards) that has enough free cards and, for
+1. **start** - in job order, the first candidate (triple preference, then most free cards) that has enough free cards and, for
    public/idle, a remaining submit slot. Free cards and slots are consumed.
 2. **queue** - jobs that did not fit: a dedicated candidate if dedicated is
    allowed (dedicated accepts queued submissions), else a public/idle
@@ -115,7 +114,7 @@ class Placement:
 class _Request:
     job: Job
     target: JobTarget
-    choices: list[tuple[str, int]]
+    choices: list[tuple[str, str, int]]
     replicas: int
     candidates: list[Candidate]
 
@@ -267,30 +266,24 @@ def _starts_now(cand: Candidate, cards: int, free: dict) -> bool:
 
 
 def _options(request: _Request, free: dict):
-    """Sorted (category_rank, choice_rank, candidate, model, count, cards) tuples.
-
-    Order: category preference, pair preference, most free cards, queue name.
-    Candidates whose total capacity is below the job's cards are dropped,
-    except idle ones: the public quota total does not bound idle jobs.
-    """
+    """Rank only configured triples, then prefer more free cards and queue name."""
     options = []
-    for cat_rank, category in enumerate(request.target.categories):
-        for choice_rank, (model, count) in enumerate(request.choices):
-            cards = count * request.replicas
-            for cand in request.candidates:
-                if cand.category != category or cand.model.lower() != str(model).lower():
-                    continue
-                if cand.category != IDLE and cand.total < cards:
-                    continue  # can never run there
-                options.append((cat_rank, choice_rank, cand, cand.model, count, cards))
-    options.sort(key=lambda o: (o[0], o[1], -_available(o[2], free), o[2].queue_name))
+    for rank, (category, model, count) in enumerate(request.choices):
+        cards = count * request.replicas
+        for cand in request.candidates:
+            if cand.category != category or cand.model.lower() != model.lower():
+                continue
+            if category != IDLE and cand.total < cards:
+                continue  # public quota does not bound idle jobs
+            options.append((rank, cand, cand.model, count, cards))
+    options.sort(key=lambda o: (o[0], -_available(o[1], free), o[1].queue_name))
     return options
 
 
 def _no_candidate_error(request: _Request) -> ConfigError:
     models = sorted({c.model for c in request.candidates})
     categories = "/".join(queue_category_alias(c) for c in request.target.categories)
-    wanted = ", ".join(f"{m} x{c}" for m, c in request.choices)
+    wanted = ", ".join(f"{m} x{c}" for _, m, c in request.choices)
     replicas = f" per replica, {request.replicas} replicas" if request.replicas > 1 else ""
     return ConfigError(
         f"job '{request.job.name}': no {categories} queue offers {wanted}{replicas}. "
@@ -319,7 +312,7 @@ def plan_placement(requests: list[_Request], free: dict, budgets: dict) -> Place
     for request in requests:
         # Options are re-sorted with the current free counts so that
         # consecutive jobs spread over pools.
-        for _, _, cand, model, count, cards in _options(request, free):
+        for _, cand, model, count, cards in _options(request, free):
             if cand.blocked:
                 continue  # FIFO queue with jobs ahead: would not start now
             if _starts_now(cand, cards, free) and has_slot(cand):
@@ -336,30 +329,30 @@ def plan_placement(requests: list[_Request], free: dict, budgets: dict) -> Place
         if request.job.name in chosen:
             continue
         options = _options(request, free)
-        dedicated = [o for o in options if o[2].category == DEDICATED]
+        dedicated = [o for o in options if o[1].category == DEDICATED]
 
         def queue_rank(o):
             # Fewest waiting cards first, then fewest jobs, then most free cards.
-            cand = o[2]
+            cand = o[1]
             return (cand.waiting_cards or 0, cand.waiting or 0,
                     -_available(cand, free), cand.queue_name)
 
         if dedicated:
             # Dedicated accepts queued submissions: pair preference, then the
             # shortest queue.
-            _, _, cand, model, count, cards = min(
-                dedicated, key=lambda o: (o[1],) + queue_rank(o))
+            _, cand, model, count, cards = min(
+                dedicated, key=lambda o: (o[0],) + queue_rank(o))
             status = QUEUE
         else:
-            with_slot = [o for o in options if has_slot(o[2])]
+            with_slot = [o for o in options if has_slot(o[1])]
             if with_slot:
-                _, _, cand, model, count, cards = min(
-                    with_slot, key=lambda o: (o[0], o[1]) + queue_rank(o))
+                _, cand, model, count, cards = min(
+                    with_slot, key=lambda o: (o[0],) + queue_rank(o))
                 take_slot(cand)
                 status = QUEUE
             else:
-                _, _, cand, model, count, cards = min(
-                    options, key=lambda o: (o[0], o[1]) + queue_rank(o))
+                _, cand, model, count, cards = min(
+                    options, key=lambda o: (o[0],) + queue_rank(o))
                 status = WAIT
         chosen[request.job.name] = Assignment(request.job, cand, model, count, cards, status)
 
@@ -404,14 +397,15 @@ def place_auto_jobs(api: PlatformAPI, jobs: list[Job],
     if not auto_jobs:
         return Placement(), {}
     targets = [job_target(j, spec) for j in auto_jobs]
+    choices = [target.placement_choices(job.resource_config)
+               for job, target in zip(auto_jobs, targets)]
     per_target, free, budgets = collect_candidates(api, [
-        (target, {str(m).lower() for m, _ in job.resource_config.accelerator_choices()})
-        for job, target in zip(auto_jobs, targets)
+        (target, {model.lower() for _, model, _ in triples})
+        for target, triples in zip(targets, choices)
     ])
     requests = [
-        _Request(job, target, job.resource_config.accelerator_choices(),
-                 total_replicas(job.resource_config), candidates)
-        for job, target, candidates in zip(auto_jobs, targets, per_target)
+        _Request(job, target, triples, total_replicas(job.resource_config), candidates)
+        for job, target, triples, candidates in zip(auto_jobs, targets, choices, per_target)
     ]
     placement = plan_placement(requests, free, budgets)
     queues = {}

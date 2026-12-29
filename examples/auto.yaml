@@ -27,7 +27,7 @@ search:
       - echo "host=$$HOSTNAME experiment=$$AIRS_EXPERIMENT_ID"
     resource_config:
       queue_name: auto
-      # Categories in preference order (dedicated, public, idle). idle jobs
+      # Categories pair by position with models and counts. Idle jobs
       # can be preempted, so only list it when that is acceptable.
       queue_category: [public, idle]
       project_set_name: baai-safety

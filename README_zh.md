@@ -131,7 +131,7 @@ run_options:
 ```yaml
 resource_config:
   queue_name: auto
-  queue_category: [public, idle]      # 偏好顺序
+  queue_category: [public, idle]      # 按位置配对，先公共 A100，再闲时 V100
   accelerator_model: [NVIDIA_A100-SXM4-40GB, NVIDIA_V100-PCIE-32GB]
   accelerator_count: [4, 8]           # 按位置配对
 ```

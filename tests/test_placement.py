@@ -102,6 +102,37 @@ def place(api, jobs, spec=None):
 
 
 class TestPreference:
+    @pytest.mark.parametrize("rank", range(4))
+    def test_service_order(self, rank):
+        a800 = "LC_NVIDIA_A800-SXM4-80GB"
+        api = FakeAPI(
+            dedicated=[dedicated_row("D", A100, 1, int(rank > 0)),
+                       dedicated_row("unlisted", a800, 8, 0)],
+            shared=[shared_row("A8", a800, 8, 0), shared_row("A1", A100, 8, 0),
+                    shared_row("V", V100, 8, 0)],
+            budgets={(IDL, "A8"): int(rank <= 1), (IDL, "A1"): int(rank <= 2),
+                     (IDL, "V"): 1})
+        job = auto_job("service", [A100, a800, A100, V100], 1,
+                       category=["dedicated", "idle", "idle", "idle"])
+        _, _, placed = place(api, [job])
+        assert placed["service"].candidate.queue_name == ["D", "A8", "A1", "V"][rank]
+        assert placed["service"].status == START
+        assert len(api.list_calls) == 2
+
+    def test_inherited_categories_must_match_before_lookup(self):
+        api = FakeAPI()
+        spec = ExperimentSpec(name="e", queue_category=["idle", "idle", "dedicated"])
+        with pytest.raises(ValueError, match="queue_category.*length"):
+            place(api, [auto_job("j", [A100, V100], 1, category=None)], spec)
+        assert api.list_calls == []
+
+    def test_no_cross_product_even_when_queued(self):
+        api = FakeAPI(dedicated=[dedicated_row("wrong", V100, 8, 0)],
+                      shared=[shared_row("wrong2", A100, 8, 0)])
+        with pytest.raises(ConfigError):
+            place(api, [auto_job("j", [A100, V100], [1, 2],
+                                 category=["dedicated", "idle"])])
+
     def test_pair_order_then_fallback_when_full(self):
         api = FakeAPI(shared=[shared_row("A", A100, 8, 0), shared_row("V", V100, 16, 0)])
         jobs = [auto_job(f"j{i}", [A100, V100], [4, 8]) for i in range(3)]
@@ -260,7 +291,7 @@ class TestApply:
         job.envs["KEEP"] = "1"
         _, queues, _ = place(api, [job])
         rc = job.resource_config
-        assert (rc.queue_name, rc.queue_category) == ("S", "public")
+        assert (rc.queue_name, rc.queue_category) == ("S", "idle")
         assert (rc.accelerator_model, rc.accelerator_count) == (V100, 8)
         assert (rc.region_name, rc.zone_name) == ("北京-大兴", "可用区A")
         assert not rc.has_choice_lists
