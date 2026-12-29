@@ -473,16 +473,18 @@ class PlatformAPI(JiudingRest):
         data = self.shared_queue_job_count(body, proj_id=proj_id, projset_id=projset_id)
         return data.get("items") or data.get("sharedQueueJobCounts") or []
 
-    def shared_waiting_counts(self, proj_id: str | None = None,
-                              projset_id: str | None = None) -> dict:
-        """Jobs waiting for resources on each shared pool, across all project sets.
+    def shared_waiting(self, proj_id: str | None = None,
+                       projset_id: str | None = None) -> tuple[dict, dict]:
+        """Waiting jobs and requested cards per shared pool, across all project sets.
 
-        ``{(category, queue_id): waiting}`` for public and idle, where waiting =
-        ``queueingCount``: Pending jobs only. Scheduling jobs already count
-        against the quota and are not waiting (verified 2026-12-03 against
-        per-job job/select states on every shared pool).
+        Returns ``(counts, cards)`` keyed by ``(category, queue_id)``. Public
+        waiting is Pending only: Scheduling jobs already count against the
+        quota. Idle pools have no queueing phase, so their jobs go to
+        Scheduling and stay there without cards; those Scheduling jobs (and
+        any Pending ones) are the idle waiting jobs.
         """
-        result = {}
+        counts: dict = {}
+        cards: dict = {}
         for category in ("QUEUE_CATEGORY_PUBLIC", "QUEUE_CATEGORY_IDLE"):
             rows = self.list_shared_queue_job_counts(
                 proj_id=proj_id, projset_id=projset_id, queue_category=category,
@@ -493,8 +495,26 @@ class PlatformAPI(JiudingRest):
                 queue_id = queue.get("queueId") or queue.get("id")
                 if not queue_id:
                     continue
-                result[(category, queue_id)] = max(int(row.get("queueingCount") or 0), 0)
-        return result
+                if category == "QUEUE_CATEGORY_IDLE":
+                    jobs = [
+                        job for job in self.queue_jobs(
+                            queue_id, (JobState.PENDING, JobState.SCHEDULING))
+                        if (job.get("queueCategory") or "") == category
+                    ]
+                    waiting = len(jobs)
+                    waiting_cards = sum(
+                        int(job.get("totalAcceleratorCount") or 0) for job in jobs)
+                else:
+                    waiting = max(int(row.get("queueingCount") or 0), 0)
+                    waiting_cards = 0
+                    if waiting:
+                        waiting_cards = sum(
+                            int(job.get("totalAcceleratorCount") or 0)
+                            for job in self.queue_waiting_jobs(queue_id)
+                            if (job.get("queueCategory") or "") == category)
+                counts[(category, queue_id)] = waiting
+                cards[(category, queue_id)] = waiting_cards
+        return counts, cards
 
     def queue_waiting_count(self, queue_id: str, proj_id: str | None = None,
                             projset_id: str | None = None) -> int:
@@ -552,45 +572,20 @@ class PlatformAPI(JiudingRest):
                 if (job.get("priority") or "") != PREEMPTIBLE_PRIORITY]
 
     def shared_idle_used_cards(self, queue_ids) -> dict:
-        """Cards idle jobs hold on each shared pool: ``{queue_id: cards}``.
+        """Cards idle jobs actually hold on each shared pool: ``{queue_id: cards}``.
 
         The pool's ``used.acceleratorCount`` leaves idle jobs out, so this sums
-        ``totalAcceleratorCount`` of the pool's Running/Starting/Scheduling
-        (``JobState.HOLDING``) rows whose own ``queueCategory`` is idle. Like
-        ``shared_waiting_cards`` the rows are read without a projset context,
-        i.e. across all project sets.
+        ``totalAcceleratorCount`` of the pool's Running/Starting idle rows.
+        Scheduling idle jobs have no cards yet and are waiting, not used.
         """
         used = {}
         for queue_id in dict.fromkeys(q for q in queue_ids if q):
             used[queue_id] = sum(
                 int(job.get("totalAcceleratorCount") or 0)
-                for job in self.queue_jobs(queue_id, JobState.HOLDING)
+                for job in self.queue_jobs(
+                    queue_id, (JobState.RUNNING, JobState.STARTING))
                 if (job.get("queueCategory") or "") == "QUEUE_CATEGORY_IDLE")
         return used
-
-    def shared_waiting_cards(self, counts: dict | None = None) -> dict:
-        """Cards the waiting jobs on each shared pool are asking for.
-
-        ``{(category, queue_id): cards}``, summed from ``totalAcceleratorCount``
-        of each Pending job. ``counts`` is a ``shared_waiting_counts()`` result
-        the caller already has; pools with nothing waiting cost no request.
-
-        The rows are read **without** a projset context on purpose:
-        job/select filters by the ``Airs-Projset-id`` header, while the shared
-        pool's FIFO is global (that is what ``allProjsets`` counts).
-        """
-        if counts is None:
-            counts = self.shared_waiting_counts()
-        cards = {}
-        for (category, queue_id), waiting in counts.items():
-            if not waiting:
-                cards[(category, queue_id)] = 0
-                continue
-            cards[(category, queue_id)] = sum(
-                int(job.get("totalAcceleratorCount") or 0)
-                for job in self.queue_waiting_jobs(queue_id)
-                if (job.get("queueCategory") or "") == category)
-        return cards
 
     def shared_queue_limits(self, proj_id: str | None = None,
                             projset_id: str | None = None) -> dict:
@@ -1119,8 +1114,8 @@ def queue_location_info(queue: dict) -> dict:
 def shared_waiting_ahead(counts: dict | None, category: str, queue_id) -> int | None:
     """Jobs waiting ahead of a new public/idle job on one shared pool.
 
-    ``counts`` comes from ``PlatformAPI.shared_waiting_counts`` (or the cards
-    of ``shared_waiting_cards``; None = unknown). Each mode only waits behind
+    ``counts`` comes from ``PlatformAPI.shared_waiting`` (counts or cards;
+    None = unknown). Each mode only waits behind
     its own mode: public jobs queue on the public quota, while idle jobs may
     be scheduled on any card of the physical cluster, so waiting public jobs
     do not hold them up (confirmed with the platform team, 2026-12-15).

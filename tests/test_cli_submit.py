@@ -364,7 +364,7 @@ class TestAutoPlacement:
                                                         monkeypatch):
         monkeypatch.chdir(project_dir)
         api = _auto_api()
-        api.shared_waiting = {("QUEUE_CATEGORY_PUBLIC", "id-A"): 3}
+        api.split_waiting = {("QUEUE_CATEGORY_PUBLIC", "id-A"): 3}
         api.shared_cards = {("QUEUE_CATEGORY_PUBLIC", "id-A"): 24}
         with patch("jrun.commands.submit.PlatformAPI", return_value=api):
             result = runner.invoke(cli, ["submit", _write(tmp_path, AUTO_SEARCH), "--dry-run"])

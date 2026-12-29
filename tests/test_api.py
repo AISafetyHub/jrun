@@ -692,26 +692,37 @@ class TestWaitingCounts:
         api, _ = _authed({"jobInfos": [{"id": "a"}, {"id": "b"}]})
         assert api.queue_waiting_count("q-1", projset_id="ps") == 2
 
-    def test_shared_waiting_counts_all_projsets(self):
+    def test_shared_waiting_counts_scheduling_idle_jobs(self):
         api, opener = _authed(
-            # Public A100 as measured 2026-12-03: 9 running, 1 Pending,
-            # 1 Scheduling -> only the Pending job waits.
-            {"items": [{"queue": {"queueId": "a100"}, "jobCount": 11, "queueingCount": 1,
-                        "approvingCount": 0, "runningCount": 9},
-                       {"queue": {"queueId": "h100"}, "jobCount": 10, "queueingCount": 2,
-                        "approvingCount": 4, "runningCount": 3}]},
-            # Idle V100: 2 running + 1 Scheduling, nothing Pending -> 0 waiting.
-            {"items": [{"queue": {"id": "v100"}, "jobCount": 3, "queueingCount": 0,
-                        "runningCount": 2}]},
+            {"items": [{"queue": {"queueId": "a100"}, "queueingCount": 1},
+                       {"queue": {"queueId": "h100"}, "queueingCount": 0}]},
+            # Public waiting stays Pending only.
+            {"jobInfos": [{"queueCategory": "QUEUE_CATEGORY_PUBLIC",
+                           "totalAcceleratorCount": 4},
+                          {"queueCategory": "QUEUE_CATEGORY_PUBLIC",
+                           "totalAcceleratorCount": 16}]},
+            {"items": [{"queue": {"id": "v100"}, "queueingCount": 0}]},
+            # Idle has no queueing phase: Scheduling jobs without cards wait.
+            {"jobInfos": [{"queueCategory": "QUEUE_CATEGORY_IDLE",
+                           "totalAcceleratorCount": 8},
+                          {"queueCategory": "QUEUE_CATEGORY_IDLE",
+                           "totalAcceleratorCount": 4},
+                          {"queueCategory": "QUEUE_CATEGORY_PUBLIC",
+                           "totalAcceleratorCount": 100}]},
         )
-        counts = api.shared_waiting_counts(projset_id="ps")
+        counts, cards = api.shared_waiting(projset_id="ps")
         assert counts == {("QUEUE_CATEGORY_PUBLIC", "a100"): 1,
-                          ("QUEUE_CATEGORY_PUBLIC", "h100"): 2,
-                          ("QUEUE_CATEGORY_IDLE", "v100"): 0}
-        for request, category in zip(opener.requests, ("PUBLIC", "IDLE")):
-            body = _body(request)
-            assert body["allProjsets"] is True
-            assert body["queueCategory"] == "QUEUE_CATEGORY_" + category
+                          ("QUEUE_CATEGORY_PUBLIC", "h100"): 0,
+                          ("QUEUE_CATEGORY_IDLE", "v100"): 2}
+        assert cards == {("QUEUE_CATEGORY_PUBLIC", "a100"): 20,
+                         ("QUEUE_CATEGORY_PUBLIC", "h100"): 0,
+                         ("QUEUE_CATEGORY_IDLE", "v100"): 12}
+        idle_request = opener.requests[3]
+        body = _body(idle_request)
+        assert body["queueId"] == "v100"
+        assert body["job_state"] == [0, 6]  # Pending and Scheduling
+        # Shared-pool waiting is global, not scoped to the caller's projset.
+        assert "Airs-projset-id" not in idle_request.headers
 
     def test_queue_waiting_jobs_reads_pending_rows(self):
         api, opener = _authed({"jobInfos": [{"totalAcceleratorCount": 4},
@@ -735,19 +746,6 @@ class TestWaitingCounts:
         assert body["queueId"] == "q-1"
         assert body["job_state"] == [0]
 
-    def test_shared_waiting_cards_sums_each_category(self):
-        api, opener = _authed({"jobInfos": [
-            {"queueCategory": "QUEUE_CATEGORY_PUBLIC", "totalAcceleratorCount": 32},
-            {"queueCategory": "QUEUE_CATEGORY_IDLE", "totalAcceleratorCount": 8},
-            {"queueCategory": "QUEUE_CATEGORY_PUBLIC", "totalAcceleratorCount": 16},
-        ]})
-        cards = api.shared_waiting_cards({("QUEUE_CATEGORY_PUBLIC", "a100"): 2,
-                                          ("QUEUE_CATEGORY_IDLE", "h100"): 0})
-        assert cards == {("QUEUE_CATEGORY_PUBLIC", "a100"): 48,
-                         ("QUEUE_CATEGORY_IDLE", "h100"): 0}
-        # The pool with nothing waiting costs no request.
-        assert len(opener.requests) == 1
-
     def test_shared_waiting_ahead_counts_only_its_own_mode(self):
         # Idle jobs may run on any card of the cluster, so waiting public jobs
         # do not hold them up (2026-12-15); each mode waits behind itself.
@@ -767,23 +765,21 @@ class TestWaitingCounts:
         assert [b["paging"]["page"] for b in bodies] == [1, 2]
         assert bodies[0]["job_state"] == [1, 5, 6]
 
-    def test_shared_idle_used_cards_sums_idle_holding_rows(self):
-        # Public-Pool-Nvidia-A100 on 2026-12-15: idle 13 Running (39 cards) and
-        # 1 Scheduling (8) next to public jobs; only the idle rows count.
+    def test_shared_idle_used_cards_excludes_scheduling(self):
+        # Idle Scheduling jobs have no cards yet; they are waiting, not used.
         api, opener = _authed(
             {"jobInfos": [
                 {"queueCategory": "QUEUE_CATEGORY_IDLE", "totalAcceleratorCount": 39},
                 {"queueCategory": "QUEUE_CATEGORY_PUBLIC", "totalAcceleratorCount": 272},
-                {"queueCategory": "QUEUE_CATEGORY_IDLE", "totalAcceleratorCount": 8},
             ]},
             {"jobInfos": []},
         )
         assert api.shared_idle_used_cards(["a100", "v100", "a100", None]) == {
-            "a100": 47, "v100": 0}
+            "a100": 39, "v100": 0}
         assert len(opener.requests) == 2  # one read per distinct pool
         body = _body(opener.requests[0])
         assert body["queueId"] == "a100"
-        assert body["job_state"] == list(JobState.HOLDING) == [1, 5, 6]
+        assert body["job_state"] == [1, 5]  # Running / Starting only
         # Read across all project sets, like the shared pool's FIFO.
         assert "Airs-projset-id" not in opener.requests[0].headers
 

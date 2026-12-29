@@ -253,15 +253,11 @@ def _waiting_stats(api: PlatformAPI, queue_list: list[dict], wanted: set,
     shared = [c for c in ("public", "idle") if c in wanted]
     if shared:
         try:
-            shared_counts = api.shared_waiting_counts(proj_id=proj_id,
-                                                      projset_id=projset_id)
+            shared_counts, shared_cards = api.shared_waiting(
+                proj_id=proj_id, projset_id=projset_id)
         except ApiError:
             shared_counts = None
         if shared_counts is not None:
-            try:
-                shared_cards = api.shared_waiting_cards(shared_counts)
-            except ApiError:
-                shared_cards = {}
             for queue in queue_list:
                 location = queue_location_info(queue)
                 category = (location.get("queue_category") or "").replace(

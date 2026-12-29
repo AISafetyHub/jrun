@@ -36,14 +36,14 @@ def shared_row(name, model, total, used, qid=None, region="北京-大兴", zone=
 
 class FakeAPI:
     def __init__(self, dedicated=(), shared=(), budgets=None, waiting=None,
-                 shared_waiting=None, waiting_error=False, waiting_cards=None,
+                 split_waiting=None, waiting_error=False, waiting_cards=None,
                  shared_cards=None, extra_waiting=None):
         self.dedicated = list(dedicated)
         self.shared = list(shared)
         self.budgets = budgets if budgets is not None else {}
         self.waiting = waiting or {}                # queue_id -> waiting jobs
         self.waiting_cards = waiting_cards or {}    # queue_id -> cards they need
-        self.shared_waiting = shared_waiting or {}  # (category, queue_id) -> waiting
+        self.split_waiting = split_waiting or {}  # (category, queue_id) -> waiting
         self.shared_cards = shared_cards or {}      # (category, queue_id) -> cards
         self.waiting_error = waiting_error
         self.extra_waiting = extra_waiting or {}    # queue_id -> extra Pending rows
@@ -81,18 +81,13 @@ class FakeAPI:
                 + [{"totalAcceleratorCount": 0}] * (count - 1)) if count else []
         return base + list(self.extra_waiting.get(queue_id, []))
 
-    def shared_waiting_counts(self, proj_id=None, projset_id=None):
+    def shared_waiting(self, proj_id=None, projset_id=None):
         self.shared_waiting_calls += 1
         if self.waiting_error:
-            raise ApiError("job-count", 500, "boom")
-        return dict(self.shared_waiting)
-
-    def shared_waiting_cards(self, counts=None):
-        self.shared_cards_calls += 1
-        if self.waiting_error:
             raise ApiError("job/select", 500, "boom")
-        return {key: self.shared_cards.get(key, value)
-                for key, value in (counts or {}).items()}
+        counts = dict(self.split_waiting)
+        return counts, {key: self.shared_cards.get(key, value)
+                        for key, value in counts.items()}
 
 
 def auto_job(name, models=A100, counts=1, category="public", roles=None, **rc):
@@ -365,7 +360,7 @@ class TestFifo:
     def test_shared_pool_with_waiting_public_jobs_is_skipped(self):
         api = FakeAPI(shared=[shared_row("busy", A100, 272, 248),
                               shared_row("quiet", A100, 16, 8)],
-                      shared_waiting={(PUB, "id-busy"): 7},
+                      split_waiting={(PUB, "id-busy"): 7},
                       shared_cards={(PUB, "id-busy"): 32})
         _, _, by_name = place(api, [auto_job("j", A100, 8)])
         assert by_name["j"].candidate.queue_name == "quiet"
@@ -373,7 +368,7 @@ class TestFifo:
 
     def test_public_not_blocked_by_waiting_idle_jobs(self):
         api = FakeAPI(shared=[shared_row("S", A100, 16, 0)],
-                      shared_waiting={(IDL, "id-S"): 9})
+                      split_waiting={(IDL, "id-S"): 9})
         _, _, by_name = place(api, [auto_job("j", A100, 8, category="public")])
         assert by_name["j"].status == START
 
@@ -381,7 +376,7 @@ class TestFifo:
         # Idle may be scheduled on any card of the cluster, so public jobs
         # queued on the public quota do not hold it up (2026-12-15).
         api = FakeAPI(shared=[shared_row("S", A100, 16, 16)],
-                      shared_waiting={(PUB, "id-S"): 6},
+                      split_waiting={(PUB, "id-S"): 6},
                       shared_cards={(PUB, "id-S"): 192})
         _, _, by_name = place(api, [auto_job("j", A100, 8, category="idle")])
         assert by_name["j"].status == START
@@ -389,7 +384,7 @@ class TestFifo:
 
     def test_idle_blocked_by_waiting_idle_jobs(self):
         api = FakeAPI(shared=[shared_row("S", A100, 16, 0)],
-                      shared_waiting={(IDL, "id-S"): 2},
+                      split_waiting={(IDL, "id-S"): 2},
                       shared_cards={(IDL, "id-S"): 32})
         _, _, by_name = place(api, [auto_job("j", A100, 8, category="idle")])
         assert by_name["j"].status == QUEUE
@@ -398,7 +393,7 @@ class TestFifo:
         # Idle looks at the cards queued ahead, not at what is free: 32 free but
         # a job with 4 cards waiting ahead still means it will not start first.
         api = FakeAPI(shared=[shared_row("S", A100, 32, 0)],
-                      shared_waiting={(IDL, "id-S"): 1},
+                      split_waiting={(IDL, "id-S"): 1},
                       shared_cards={(IDL, "id-S"): 4})
         _, _, by_name = place(api, [auto_job("j", A100, 8, category="idle")])
         assert by_name["j"].status == QUEUE

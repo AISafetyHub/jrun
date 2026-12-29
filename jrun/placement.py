@@ -165,8 +165,7 @@ def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]
     budgets: dict[tuple, int | None] = {}
     budget_contexts: set[str] = set()
     dedicated_waiting: dict = {}
-    shared_waiting: dict[str, dict | None] = {}
-    shared_cards: dict[str, dict | None] = {}
+    shared_wait: dict[str, tuple[dict | None, dict | None]] = {}
     per_target = []
     for target, wanted_models in targets:
         key = _context_key(target)
@@ -191,24 +190,15 @@ def collect_candidates(api: PlatformAPI, targets: list[tuple[JobTarget, set[str]
                     for (cat, queue_name), value in remaining.items():
                         budgets[(scope, cat, queue_name)] = value
                     budget_contexts.add(scope)
-                if (projset_id or "") not in shared_waiting:
+                if (projset_id or "") not in shared_wait:
                     try:
-                        counts = api.shared_waiting_counts(
+                        counts, cards = api.shared_waiting(
                             proj_id=proj_id, projset_id=projset_id)
                     except ApiError:
                         # Unknown: fall back to free cards only.
-                        counts = None
-                    shared_waiting[projset_id or ""] = counts
-                    if counts is None:
-                        shared_cards[projset_id or ""] = None
-                    else:
-                        try:
-                            shared_cards[projset_id or ""] = api.shared_waiting_cards(
-                                counts)
-                        except ApiError:
-                            shared_cards[projset_id or ""] = None
-                shared_counts = shared_waiting[projset_id or ""]
-                cards_ahead = shared_cards[projset_id or ""]
+                        counts = cards = None
+                    shared_wait[projset_id or ""] = (counts, cards)
+                shared_counts, cards_ahead = shared_wait[projset_id or ""]
             rows = filter_queues(rows_cache[cache_key], target.project_set_name,
                                  target.project_name, target.region_name, target.zone_name)
             for row in rows:

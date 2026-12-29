@@ -70,7 +70,7 @@ Token 有效期默认 7200 秒（2 小时），过期需重新换取。
 
 `job/select` 的过滤行为按 `Airs-Projset-id` 头切换（2026-12-03 实测，manager
 账号）：带头时只返回该项目集的任务；**不带头时返回所有项目集**的任务。共享池的
-FIFO 是全平台的，所以 `PlatformAPI.shared_waiting_cards()` 读 Pending 任务行时故意
+FIFO 是全平台的，所以 `PlatformAPI.shared_waiting()` 读等待任务行时故意
 不带 projset 上下文，才能和 `allProjsets: true` 的计数口径一致。
 
 ### 超时与请求追踪
@@ -775,7 +775,7 @@ Response
 ```
 
 `job/select` 的行带 `queueId` / `queueName` / `priority`；共享池任务的行还可能带 `queueCategory`
-（`shared_waiting_cards` 按行自己的 `queueCategory` 分池统计就依赖这一点），dedicated 任务的行没有该字段。
+（`shared_waiting` 按行自己的 `queueCategory` 分池统计就依赖这一点），dedicated 任务的行没有该字段。
 `jrun job status` / `experiment jobs` 优先用行上的 `queueCategory`，缺失时再按队列归属 + `priority` 推导
 （规则见 §11）。
 
@@ -1728,22 +1728,26 @@ Body（`projsetId` / `zoneId` 只在有值时发送）：
 `queueingCount`、`queueingHighCount`、`approvingCount` 为本项目集在该模式下的
 作业数；`allProjsets: true` 时统计所有项目集（2026-11-25 实测可用）。
 
-**排队任务数**（`PlatformAPI.shared_waiting_counts()`，auto 选队列和 `jrun queues`
-的 WAITING 列）：每种模式各调用一次 `allProjsets: true`，排队数 = `queueingCount`，
-即该模式下所有项目集处于 **Pending** 的任务数。Scheduling 不算排队：这类任务已经
-计入队列 quota，不会挡住新任务。2026-12-03 用 `job/select` 按 `queueId` 逐个核对
-全部共享池：`queueingCount` 与 Pending 数完全一致，Scheduling 一律不计入（例如
-`Public-Pool-Nvidia-A100` 公共模式 1 Pending + 1 Scheduling → `queueingCount` 1；
-闲时模式各池只有 Scheduling → 0）。此前（2026-11-25）用
-`jobCount − runningCount − approvingCount` 把 Scheduling 也算进了排队，已改正。
-注意 `allProjsets: true` 统计的是全平台，含其他项目集的任务；平台网页的队列任务
-列表只显示本项目集，两者不一致是正常的。
+**等待任务数与等待卡数**（`PlatformAPI.shared_waiting()`，auto 选队列和
+`jrun queues` 的 WAITING / WAIT_CARDS 列）：返回 `(counts, cards)`，键为
+`(模式, queueId)`，一次读取同时得出，避免显示和落位对不上。每种模式先调用一次
+`allProjsets: true` 的 job-count 拿到池子：
 
-**排队任务要的卡数**（`PlatformAPI.shared_waiting_cards()`，`jrun queues` 的
-WAIT_CARDS 列）：本接口不返回卡数，所以对 `queueingCount > 0` 的池子再发一次
-`job/select`（`queueId` + `job_state: [0]`），把每行 `totalAcceleratorCount` 相加，
-并按行自己的 `queueCategory` 分到对应模式。`job/select` 的 body 里写 `queueCategory`
-不生效（2026-12-03 实测：PUBLIC 和 IDLE 返回同样的 total），只能拿到行之后自己分。
+- **公共池**：等待数 = `queueingCount`，即该模式下所有项目集处于 **Pending** 的
+  任务数；Scheduling 的任务已经计入 quota，不挡后面的任务，不算等待（2026-12-03
+  用 `job/select` 按 `queueId` 逐个核对：`queueingCount` 与 Pending 数完全一致）。
+  卡数对 `queueingCount > 0` 的池子再发一次 `job/select`（`queueId` +
+  `job_state: [0]`），把 Pending 的 `totalAcceleratorCount` 相加。
+- **闲时池**：没有排队阶段，提交后直接进入 Scheduling，拿不到卡就停在 Scheduling。
+  所以等待数 = 该池 `queueCategory == QUEUE_CATEGORY_IDLE` 的 Scheduling（及
+  Pending）任务数，卡数是它们的 `totalAcceleratorCount` 之和；一次 `job/select`
+  （`queueId` + `job_state: [0, 6]`，不带项目集头）同时得到这两个数。
+- `job/select` 的 body 里写 `queueCategory` 不生效（2026-12-03 实测：PUBLIC 和
+  IDLE 返回同样的 total），只能拿到行之后按行自己的 `queueCategory` 分。
+
+注意 `allProjsets: true` 统计的是全平台，含其他项目集的任务；平台网页的队列任务
+列表只显示本项目集，两者不一致是正常的。此前（2026-11-25）用
+`jobCount − runningCount − approvingCount` 把 Scheduling 也算进了公共排队，已改正。
 
 注意 `shared-queue/list` 的 `quota`/`used` **只描述公共额度**，不含闲时任务的占用：
 `Public-Pool-NVIDIA-V100` 上有两个闲时任务跑着、占 13 张卡，`used.acceleratorCount`
@@ -1757,10 +1761,11 @@ WAIT_CARDS 列）：本接口不返回卡数，所以对 `queueingCount > 0` 的
   闲时卡数判断（`placement._starts_now`）。
 
 **闲时已用卡**（`PlatformAPI.shared_idle_used_cards(queue_ids)`）：每个共享池发
-`job/select`（`queueId` + `job_state: [1, 5, 6]` = Running/Scheduling/Stopping，即
-`JobState.HOLDING`，不带项目集头，统计全平台），分页读完，取 `queueCategory ==
-QUEUE_CATEGORY_IDLE` 的行把 `totalAcceleratorCount` 相加。2026-12-15 实测
-`Public-Pool-Nvidia-H100`：公共 quota 424 / used 400，闲时任务另占 58 卡，与 used 无关。
+`job/select`（`queueId` + `job_state: [1, 5]` = Running/Starting，不带项目集头，
+统计全平台），分页读完，取 `queueCategory == QUEUE_CATEGORY_IDLE` 的行把
+`totalAcceleratorCount` 相加。Scheduling 的闲时任务还没有卡，算等待而不是占用，
+因此不计入 USED。2026-12-15 实测 `Public-Pool-Nvidia-H100`：公共 quota 424 /
+used 400，闲时任务另占 58 卡，与 used 无关。
 
 共享资源池按 FIFO 处理，每种模式只排在自己模式的等待任务之后
 （`api.shared_waiting_ahead()`）：公共任务排在等待中的公共任务之后；闲时任务可用
@@ -1874,7 +1879,7 @@ jrun 写入的变量也会出现在任务环境中（实测）：config 的 `env
 | `POST /projsets/select-joined` | `projsets_select_joined` | `list_joined_projsets` / `resolve_project_context` / `whoami` | projset 上下文补全；`project_set_name`/`project_name` → ID；远程服务检查调用者是否已加入项目集 |
 | `POST /queue/select` | `queue_select` | `list_queues` / `list_category_queues` / `find_queue` / `queue_free_resources`；`placement.py` `collect_candidates` | `jrun queues`、队列名→ID 解析、空闲配额、调度策略、auto 选队列的专属候选 |
 | `POST /shared-queue/list` | `shared_queue_list` | `list_shared_queues(all_pools=True)`（仅 `jrun queues --all`）；远程服务以调用者 token（idle 视角）检查资源池可见性 | 不带 `projsetId` 的全部资源池（`--all`）；该接口只返回 `visibleProjsets` 内的池子，所以不作默认资源池来源 |
-| `POST /shared-queue/job-count` | `shared_queue_job_count` | `list_shared_queue_job_counts` / `list_shared_queues`（默认）/ `shared_queue_budgets` / `shared_waiting_counts`；`placement.py` `collect_candidates` | 共享资源池列表（每行 `queue` 即队列对象；idle 模式返回全部池子）与卡型、配额、集群/可用区；本项目集运行/排队数（RUN 列、剩余提交名额）；所有项目集的排队数（WAITING 列、auto 避开 FIFO 排队） |
+| `POST /shared-queue/job-count` | `shared_queue_job_count` | `list_shared_queue_job_counts` / `list_shared_queues`（默认）/ `shared_queue_budgets` / `shared_waiting`；`placement.py` `collect_candidates` | 共享资源池列表（每行 `queue` 即队列对象；idle 模式返回全部池子）与卡型、配额、集群/可用区；本项目集运行/排队数（RUN 列、剩余提交名额）；所有项目集的等待数（WAITING 列、auto 避开 FIFO 排队；闲时池的等待从 job/select 的 Scheduling 行读） |
 | `POST /shared-queue/config` | `shared_queue_config` | `shared_queue_limits` / `shared_queue_budgets` | 公共/闲时每个共享队列的上限；剩余提交名额 |
 | `POST /job/cancel` | `job_cancel` | `cancel_job` | `PlatformClient.job_stop()`（`jrun job stop`、覆盖前停止旧 job） |
 | `POST /job/archive` | `job_archive` | `archive_job` | `PlatformClient.job_cancel()`（`jrun job remove` 归档已结束的 job） |
@@ -1920,15 +1925,16 @@ jrun 侧的定义在 `jiuding/enums.py`（本节与它保持一致）：平台�
 | 3 | Failed | 失败结束 | 终态 |
 | 4 | Cancelled | 被取消（归档后） | 终态 |
 | 5 | Starting | 资源已分配，容器启动中 | 活跃 |
-| 6 | Scheduling | 已进入调度，资源已计入 quota | 活跃；不计入排队数 |
+| 6 | Scheduling | 已进入调度，资源已计入 quota | 活跃；公共池不计入排队数，闲时池算等待 |
 | 7 | Stopped | 被停止 | 终态 |
 | 8 | Migrating | 迁移中（未实测；jrun 不特殊处理） | 不在活跃/终态集合内 |
 | 9 | Approving | 公共池任务等待审批 | 活跃 |
 | 10 | Rejected | 审批被拒（未实测；jrun 不特殊处理） | 不在活跃/终态集合内 |
 
-排队数（`jrun queues` 的 WAITING 列、auto 选队列的 FIFO 判断）使用的是
-`JobState.WAITING = (Pending,)`。Scheduling 的任务已计入 quota，不算排队（2026-12-03 核实，见
-shared-queue/job-count 一节）。专属队列的排队数还会去掉 `priority: low` 的可抢占任务
+公共池排队数（`jrun queues` 的 WAITING 列、auto 选队列的 FIFO 判断）使用的是
+`JobState.WAITING = (Pending,)`。Scheduling 的任务已计入 quota，不算公共排队（2026-12-03 核实，见
+shared-queue/job-count 一节）；闲时池没有排队阶段，Scheduling 的闲时任务就是等待
+（见 shared-queue/job-count 一节的 `shared_waiting`）。专属队列的排队数还会去掉 `priority: low` 的可抢占任务
 （`dedicated_waiting_jobs()`，见第 4 节「按优先级的配额与占用」）。
 
 jrun 自己的状态词表在 `models.py`，与上表不是一一对应：

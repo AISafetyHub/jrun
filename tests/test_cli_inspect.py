@@ -17,6 +17,7 @@ class TestQueues:
         monkeypatch.chdir(tmp_path)  # no .jrun: proj ids fall back to None
         mock_api = MagicMock()
         mock_api.list_queues.return_value = [SAMPLE_QUEUE]
+        mock_api.shared_waiting.return_value = ({}, {})
         mock_api_cls.return_value = mock_api
 
         result = runner.invoke(cli, ["queues"])
@@ -70,8 +71,7 @@ class TestQueues:
             "clusterDisplayName": "中科大脑-摩尔无锡", "zoneDisplayName": "可用区A",
         }}]
         mock_api.shared_queue_limits.return_value = {}
-        mock_api.shared_waiting_counts.return_value = {}
-        mock_api.shared_waiting_cards.return_value = {}
+        mock_api.shared_waiting.return_value = ({}, {})
         mock_api_cls.return_value = mock_api
 
         result = runner.invoke(cli, ["queues", "--category", "public"])
@@ -92,8 +92,7 @@ class TestQueues:
         mock_api.list_queues.return_value = []
         mock_api.list_shared_queue_job_counts.return_value = []
         mock_api.shared_queue_limits.return_value = {}
-        mock_api.shared_waiting_counts.return_value = {}
-        mock_api.shared_waiting_cards.return_value = {}
+        mock_api.shared_waiting.return_value = ({}, {})
         mock_api_cls.return_value = mock_api
 
         result = runner.invoke(cli, ["queues", "--all", "--category", "public"])
@@ -110,8 +109,7 @@ class TestQueues:
         mock_api.list_queues.return_value = []
         mock_api.list_shared_queue_job_counts.return_value = []
         mock_api.shared_queue_limits.return_value = {}
-        mock_api.shared_waiting_counts.return_value = {}
-        mock_api.shared_waiting_cards.return_value = {}
+        mock_api.shared_waiting.return_value = ({}, {})
         mock_api_cls.return_value = mock_api
 
         result = runner.invoke(cli, ["queues", "--category", "public"])
@@ -127,6 +125,7 @@ class TestQueues:
         monkeypatch.chdir(tmp_path)
         mock_api = MagicMock()
         mock_api.list_queues.return_value = [SAMPLE_QUEUE]
+        mock_api.shared_waiting.return_value = ({}, {})
         mock_api_cls.return_value = mock_api
 
         result = runner.invoke(cli, ["queues", "--ids"])
@@ -162,6 +161,7 @@ class TestQueues:
             "runningCount": 1,
         }]
         mock_api.shared_queue_limits.return_value = {"max_jobs_per_projset": 4}
+        mock_api.shared_waiting.return_value = ({}, {})
         mock_api_cls.return_value = mock_api
 
         result = runner.invoke(cli, ["queues", "--category", "public"])
@@ -188,6 +188,7 @@ class TestQueues:
              "runningCount": 2}]
         mock_api.shared_queue_limits.return_value = {
             "max_jobs_per_projset": 4, "max_idle_jobs_per_projset": 5}
+        mock_api.shared_waiting.return_value = ({}, {})
         mock_api_cls.return_value = mock_api
 
         result = runner.invoke(cli, ["queues"])
@@ -217,8 +218,7 @@ class TestQueues:
             "zoneDisplayName": "可用区A",
         }}]
         mock_api.shared_queue_limits.return_value = {}
-        mock_api.shared_waiting_counts.return_value = {}
-        mock_api.shared_waiting_cards.return_value = {}
+        mock_api.shared_waiting.return_value = ({}, {})
         mock_api.shared_idle_used_cards.return_value = {}
         mock_api_cls.return_value = mock_api
 
@@ -237,6 +237,7 @@ class TestQueues:
         mock_api = MagicMock()
         mock_api.list_queues.return_value = []
         mock_api.list_shared_queue_job_counts.side_effect = ApiError("u", 403, "forbidden")
+        mock_api.shared_waiting.return_value = ({}, {})
         mock_api_cls.return_value = mock_api
         result = runner.invoke(cli, ["queues", "--category", "idle"])
         # The pools come from job-count, so a failed read hides them — but it
@@ -270,8 +271,7 @@ class TestQueuesWaiting:
                        "QUEUE_CATEGORY_" + kw["queue_category"].upper()}}
             for q in shared]
         mock_api.shared_queue_limits.return_value = {}
-        mock_api.shared_waiting_counts.return_value = {}
-        mock_api.shared_waiting_cards.return_value = {}
+        mock_api.shared_waiting.return_value = ({}, {})
         mock_api.queue_waiting_jobs.return_value = []
         mock_api.dedicated_waiting_jobs.side_effect = (
             lambda *a, **kw: RealAPI.dedicated_waiting_jobs(mock_api, *a, **kw))
@@ -323,10 +323,9 @@ class TestQueuesWaiting:
         pool = {"queueId": "s", "name": "Public-Pool-A100", "clusterDisplayName": "c",
                 "quota": {"acceleratorCount": 8}, "used": {"acceleratorCount": 3}}
         api = self._api(mock_api_cls, shared=[pool])
-        api.shared_waiting_counts.return_value = {
-            ("QUEUE_CATEGORY_PUBLIC", "s"): 2, ("QUEUE_CATEGORY_IDLE", "s"): 5}
-        api.shared_waiting_cards.return_value = {
-            ("QUEUE_CATEGORY_PUBLIC", "s"): 64, ("QUEUE_CATEGORY_IDLE", "s"): 8}
+        api.shared_waiting.return_value = (
+            {("QUEUE_CATEGORY_PUBLIC", "s"): 2, ("QUEUE_CATEGORY_IDLE", "s"): 5},
+            {("QUEUE_CATEGORY_PUBLIC", "s"): 64, ("QUEUE_CATEGORY_IDLE", "s"): 8})
         public = runner.invoke(cli, ["queues", "--category", "public"])
         idle = runner.invoke(cli, ["queues", "--category", "idle"])
         assert _waiting_cell(public.output, "Public-Pool-A100") == "2"
@@ -334,8 +333,6 @@ class TestQueuesWaiting:
         assert _waiting_cell(idle.output, "Public-Pool-A100") == "5"
         assert _wait_cards_cell(public.output, "Public-Pool-A100") == "64"
         assert _wait_cards_cell(idle.output, "Public-Pool-A100") == "8"
-        api.shared_waiting_cards.assert_called_with(
-            api.shared_waiting_counts.return_value)
 
     @patch("jrun.commands.inspect.PlatformAPI")
     def test_waiting_errors_show_dash(self, mock_api_cls, runner):
@@ -367,10 +364,9 @@ class TestQueuesIdleCards:
 
     def _api(self, mock_api_cls):
         api = TestQueuesWaiting._api(mock_api_cls, shared=[self.POOL])
-        api.shared_waiting_counts.return_value = {
-            ("QUEUE_CATEGORY_PUBLIC", "h100"): 6, ("QUEUE_CATEGORY_IDLE", "h100"): 1}
-        api.shared_waiting_cards.return_value = {
-            ("QUEUE_CATEGORY_PUBLIC", "h100"): 192, ("QUEUE_CATEGORY_IDLE", "h100"): 4}
+        api.shared_waiting.return_value = (
+            {("QUEUE_CATEGORY_PUBLIC", "h100"): 6, ("QUEUE_CATEGORY_IDLE", "h100"): 1},
+            {("QUEUE_CATEGORY_PUBLIC", "h100"): 192, ("QUEUE_CATEGORY_IDLE", "h100"): 4})
         api.shared_idle_used_cards.return_value = {"h100": 58}
         return api
 
@@ -615,8 +611,7 @@ class TestQueuesJson:
             },
             "runningCount": 2}]
         mock_api.shared_queue_limits.return_value = {"max_idle_jobs_per_projset": 5}
-        mock_api.shared_waiting_counts.return_value = {}
-        mock_api.shared_waiting_cards.return_value = {}
+        mock_api.shared_waiting.return_value = ({}, {})
         mock_api.shared_idle_used_cards.return_value = {"shared-q": 6}
         mock_api_cls.return_value = mock_api
 
